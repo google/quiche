@@ -241,18 +241,26 @@ bool HeaderValidator::IsValidHeaderName(absl::string_view name) {
 
 bool HeaderValidator::IsValidHeaderValue(absl::string_view value,
                                          ObsTextOption option) {
-  // Using bitwise `&=` without early exit and keeping `valid` local to each
-  // branch lets compilers auto-vectorize both loops as SIMD reductions.
-  if (option == ObsTextOption::kAllow) {
-    bool valid = true;
-    for (const uint8_t c : value) {
-      valid &= IsValidHeaderValueChar(c, ObsTextOption::kAllow);
-    }
-    return valid;
-  }
+  return option == ObsTextOption::kAllow
+             ? IsValidHeaderValueWithObsText(value)
+             : IsValidHeaderValueWithoutObsText(value);
+}
+
+bool HeaderValidator::IsValidHeaderValueWithObsText(absl::string_view value) {
+  // Using bitwise `&=` without early exit lets compilers auto-vectorize the
+  // loop as a SIMD reduction.
   bool valid = true;
   for (const uint8_t c : value) {
-    valid &= IsValidHeaderValueChar(c, ObsTextOption::kDisallow);
+    valid &= IsValidHeaderValueCharWithObsText(c);
+  }
+  return valid;
+}
+
+bool HeaderValidator::IsValidHeaderValueWithoutObsText(
+    absl::string_view value) {
+  bool valid = true;
+  for (const uint8_t c : value) {
+    valid &= IsValidHeaderValueCharWithoutObsText(c);
   }
   return valid;
 }

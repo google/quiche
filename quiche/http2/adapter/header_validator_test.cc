@@ -146,12 +146,12 @@ TEST(HeaderValidatorTest, IsValidHeaderValueAllBytes) {
     const bool expected_no_obstext =
         absl::StrContains(kHttp2HeaderValueAllowedChars, static_cast<char>(c));
     const bool expected_with_obstext = expected_no_obstext || c >= 0x80;
-    EXPECT_EQ(HeaderValidator::IsValidHeaderValueChar(static_cast<uint8_t>(c),
-                                                      ObsTextOption::kDisallow),
+    EXPECT_EQ(HeaderValidator::IsValidHeaderValueCharWithoutObsText(
+                  static_cast<uint8_t>(c)),
               expected_no_obstext)
         << "byte " << c;
-    EXPECT_EQ(HeaderValidator::IsValidHeaderValueChar(static_cast<uint8_t>(c),
-                                                      ObsTextOption::kAllow),
+    EXPECT_EQ(HeaderValidator::IsValidHeaderValueCharWithObsText(
+                  static_cast<uint8_t>(c)),
               expected_with_obstext)
         << "byte " << c;
     // Exercise both vectorized chunks and scalar remainders across lengths.
@@ -159,6 +159,12 @@ TEST(HeaderValidatorTest, IsValidHeaderValueAllBytes) {
       for (const size_t position : {size_t{0}, size / 2, size - 1}) {
         std::string value(size, 'v');
         value[position] = static_cast<char>(c);
+        EXPECT_EQ(HeaderValidator::IsValidHeaderValueWithoutObsText(value),
+                  expected_no_obstext)
+            << "byte " << c << " at " << position << " of " << size;
+        EXPECT_EQ(HeaderValidator::IsValidHeaderValueWithObsText(value),
+                  expected_with_obstext)
+            << "byte " << c << " at " << position << " of " << size;
         EXPECT_EQ(HeaderValidator::IsValidHeaderValue(value,
                                                       ObsTextOption::kDisallow),
                   expected_no_obstext)
