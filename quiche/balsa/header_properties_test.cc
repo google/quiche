@@ -1,9 +1,12 @@
 #include "quiche/balsa/header_properties.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "quiche/common/platform/api/quiche_test.h"
 
@@ -92,6 +95,7 @@ TEST(HeaderPropertiesTest, KeyMoreRestrictiveThanValue) {
 }
 
 TEST(HeaderPropertiesTest, HasInvalidHeaderChars) {
+  EXPECT_FALSE(HasInvalidHeaderChars(""));
   const char with_null[] = "Here's l\x00king at you, kid";
   EXPECT_TRUE(HasInvalidHeaderChars(std::string(with_null, sizeof(with_null))));
   EXPECT_TRUE(HasInvalidHeaderChars("Why's \x06 afraid of \x07? \x07\x08\x09"));
@@ -103,6 +107,26 @@ TEST(HeaderPropertiesTest, HasInvalidHeaderChars) {
   EXPECT_FALSE(HasInvalidHeaderChars("Al\right"));
   EXPECT_FALSE(HasInvalidHeaderChars("\new day"));
   EXPECT_FALSE(HasInvalidHeaderChars("\x42 is a nice character"));
+}
+
+TEST(HeaderPropertiesTest, InvalidHeaderCharExhaustive256AndVectorBoundaries) {
+  const absl::string_view invalid_chars(kInvalidHeaderCharList,
+                                        sizeof(kInvalidHeaderCharList));
+  constexpr size_t kLengths[] = {1, 5, 12, 16, 32, 40, 67};
+  for (int b = 0; b < 256; ++b) {
+    const uint8_t byte = static_cast<uint8_t>(b);
+    const char ch = static_cast<char>(byte);
+    const bool expected_invalid = absl::StrContains(invalid_chars, ch);
+    EXPECT_EQ(IsInvalidHeaderChar(byte), expected_invalid) << "byte=" << b;
+    for (const size_t len : kLengths) {
+      for (const size_t pos : {size_t{0}, len / 2, len - 1}) {
+        std::string value(len, 'a');
+        value[pos] = ch;
+        EXPECT_EQ(HasInvalidHeaderChars(value), expected_invalid)
+            << "byte=" << b << " len=" << len << " pos=" << pos;
+      }
+    }
+  }
 }
 
 TEST(HeaderPropertiesTest, HasInvalidPathChar) {

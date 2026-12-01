@@ -90,12 +90,12 @@ buildInvalidHeaderKeyCharLookupTableAllowDoubleQuote() {
   return invalidCharTable;
 }
 
-constexpr std::array<bool, 256> buildInvalidCharLookupTable() {
-  std::array<bool, 256> invalidCharTable{};
-  for (uint8_t c : kInvalidHeaderCharList) {
-    invalidCharTable[c] = true;
-  }
-  return invalidCharTable;
+// Returns true if `c` is not in `kInvalidHeaderCharList`:
+// {0x09, 0x0a, 0x0d, 0x20-0x7e, 0x80-0xff}.
+// Note that `(c | 0x04) == 0x0d` matches both `\t` (0x09) and `\r` (0x0d).
+constexpr bool IsValidHeaderCharImpl(uint8_t c) {
+  return static_cast<bool>(((c >= 0x20) & (c != 0x7f)) | ((c | 0x04) == 0x0d) |
+                           (c == '\n'));
 }
 
 constexpr std::array<bool, 256> kAllTrueArray = {
@@ -188,12 +188,7 @@ bool IsInvalidHeaderKeyCharAllowDoubleQuote(uint8_t c) {
   return invalidHeaderKeyCharTable[c];
 }
 
-bool IsInvalidHeaderChar(uint8_t c) {
-  static constexpr std::array<bool, 256> invalidCharTable =
-      buildInvalidCharLookupTable();
-
-  return invalidCharTable[c];
-}
+bool IsInvalidHeaderChar(uint8_t c) { return !IsValidHeaderCharImpl(c); }
 
 bool IsValidTokenChar(uint8_t c) {
   static constexpr std::array<bool, 256> validTokenCharTable =
@@ -230,12 +225,13 @@ bool IsValidChunkExtensionValChar(uint8_t c) {
 }
 
 bool HasInvalidHeaderChars(absl::string_view value) {
-  for (const char c : value) {
-    if (IsInvalidHeaderChar(c)) {
-      return true;
-    }
+  bool valid = true;
+  for (const uint8_t c : value) {
+    // Do not convert this to an early return, as that will prevent the compiler
+    // from vectorizing this loop.
+    valid &= IsValidHeaderCharImpl(c);
   }
-  return false;
+  return !valid;
 }
 
 bool HasInvalidPathChar(absl::string_view value) {
