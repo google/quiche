@@ -1815,13 +1815,17 @@ TEST_P(EndToEndTest, ReceiveTimestampsStats) {
   QuicConnection* client_connection = GetClientConnection();
   ASSERT_NE(client_connection, nullptr);
   client_connection->EnableIncomingReceiveTimestamps(1024);
-  client_connection->EnableOutgoingReceiveTimestamps(1024);
+  client_connection->EnableOutgoingReceiveTimestamps(
+      1024, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
 
   server_thread_->Pause();
   QuicConnection* server_connection = GetServerConnection();
   if (server_connection != nullptr) {
     server_connection->EnableIncomingReceiveTimestamps(1024);
-    server_connection->EnableOutgoingReceiveTimestamps(1024);
+    server_connection->EnableOutgoingReceiveTimestamps(
+        1024, /*exponent=*/0,
+        QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
   } else {
     ADD_FAILURE() << "Missing server connection";
   }

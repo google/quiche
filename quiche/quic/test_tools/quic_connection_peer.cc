@@ -613,9 +613,11 @@ bool QuicConnectionPeer::TestLastReceivedPacketInfoDefaults() {
       << (info.decrypted_level == ENCRYPTION_INITIAL)
       << " frames.empty passed: " << info.frames.empty()
       << " ecn_codepoint passed: " << (info.ecn_codepoint == ECN_NOT_ECT)
+      << " kernel_receive_timestamp passed: "
+      << (info.kernel_receive_timestamp == QuicTime::Zero())
       << " sizeof(ReceivedPacketInfo) passed: "
       << (sizeof(size_t) != 8 ||
-          sizeof(QuicConnection::ReceivedPacketInfo) == 248);
+          sizeof(QuicConnection::ReceivedPacketInfo) == 256);
   return info.destination_address == QuicSocketAddress() &&
          info.source_address == QuicSocketAddress() &&
          info.receipt_time == QuicTime::Zero() &&
@@ -625,11 +627,12 @@ bool QuicConnectionPeer::TestLastReceivedPacketInfoDefaults() {
          // There's no simple way to compare all the values of QuicPacketHeader.
          info.frames.empty() && info.ecn_codepoint == ECN_NOT_ECT &&
          info.actual_destination_address == QuicSocketAddress() &&
+         info.kernel_receive_timestamp == QuicTime::Zero() &&
          // If the condition below fails, the contents of ReceivedPacketInfo
          // have changed. Please add the relevant conditions and update the
          // length below.
          (sizeof(size_t) != 8 ||
-          sizeof(QuicConnection::ReceivedPacketInfo) == 248);
+          sizeof(QuicConnection::ReceivedPacketInfo) == 256);
 }
 
 // static

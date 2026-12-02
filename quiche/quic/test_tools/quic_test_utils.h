@@ -1428,7 +1428,7 @@ class MockReceivedPacketManager : public QuicReceivedPacketManager {
 
   MOCK_METHOD(void, RecordPacketReceived,
               (const QuicPacketHeader& header, QuicTime receipt_time,
-               const QuicEcnCodepoint ecn),
+               const QuicEcnCodepoint ecn, QuicTime kernel_receive_timestamp),
               (override));
   MOCK_METHOD(bool, IsMissing, (QuicPacketNumber packet_number), (override));
   MOCK_METHOD(bool, IsAwaitingPacket, (QuicPacketNumber packet_number),

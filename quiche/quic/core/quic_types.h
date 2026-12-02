@@ -1025,6 +1025,56 @@ struct QUICHE_EXPORT QuicRttSample {
   bool operator==(const QuicRttSample& other) const = default;
 };
 
+// Indicates where the receive timestamps sent to peer in ACK_RECEIVE_TIMESTAMPS
+// come from.
+enum class QuicReceiveTimestampSource : uint8_t {
+  kUnknown,
+
+  // Default clock used by the relevant packet reader. For QuicPacketReader,
+  // that is QuicClock::Now().
+  kDefaultClock,
+
+  // Kernel timestamps obtained via SO_TIMESTAMPING or a similar mechanism.
+  kKernelTimestamp,
+};
+
+QUICHE_EXPORT absl::string_view QuicReceiveTimestampSourceToString(
+    QuicReceiveTimestampSource source);
+QUICHE_EXPORT std::ostream& operator<<(std::ostream& os,
+                                       QuicReceiveTimestampSource source);
+template <typename Sink>
+void AbslStringify(Sink& sink, QuicReceiveTimestampSource source) {
+  sink.Append(QuicReceiveTimestampSourceToString(source));
+}
+
+// Indicates the policy for determining what clock to use for receive timestamps
+// sent in ACK_RECEIVE_TIMESTAMPS.
+enum class QuicReceiveTimestampSourcePolicy : uint8_t {
+  // Only use default clock. Note that with the default UDP reader, all packets
+  // received via `recvmmsg()` will get the same timestamp, making it unsuitable
+  // for some timestamp use cases (such as chirping).
+  kDefaultClockOnly,
+
+  // Only use kernel timestamps. If the platform does not provide those, no
+  // timestamps are sent. Note that this will still have the same timestamp
+  // aliasing issue as the default clock if UDP GRO is enabled.
+  kKernelTimestampsOnly,
+
+  // Use kernel timestamps, with default clock as a fallback. The source is
+  // determined on the first packet; the source of the first packet is then
+  // consistently used throughout the connection.
+  kKernelTimestampsPreferred,
+};
+
+QUICHE_EXPORT absl::string_view QuicReceiveTimestampSourcePolicyToString(
+    QuicReceiveTimestampSourcePolicy policy);
+QUICHE_EXPORT std::ostream& operator<<(std::ostream& os,
+                                       QuicReceiveTimestampSourcePolicy policy);
+template <typename Sink>
+void AbslStringify(Sink& sink, QuicReceiveTimestampSourcePolicy policy) {
+  sink.Append(QuicReceiveTimestampSourcePolicyToString(policy));
+}
+
 }  // namespace quic
 
 #endif  // QUICHE_QUIC_CORE_QUIC_TYPES_H_

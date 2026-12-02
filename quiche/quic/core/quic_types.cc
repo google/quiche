@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "quiche/quic/core/quic_error_codes.h"
 #include "quiche/common/print_elements.h"
 
@@ -505,6 +506,43 @@ bool operator==(const QuicSSLConfig& lhs, const QuicSSLConfig& rhs) {
          lhs.reject_unusable_ech_config == rhs.reject_unusable_ech_config &&
          lhs.require_retry_token_for_zero_rtt ==
              rhs.require_retry_token_for_zero_rtt;
+}
+
+absl::string_view QuicReceiveTimestampSourceToString(
+    QuicReceiveTimestampSource source) {
+  switch (source) {
+    case QuicReceiveTimestampSource::kUnknown:
+      return "kUnknown";
+    case QuicReceiveTimestampSource::kDefaultClock:
+      return "kDefaultClock";
+    case QuicReceiveTimestampSource::kKernelTimestamp:
+      return "kKernelTimestamp";
+  }
+  return "Unknown";
+}
+
+std::ostream& operator<<(std::ostream& os, QuicReceiveTimestampSource source) {
+  os << QuicReceiveTimestampSourceToString(source);
+  return os;
+}
+
+absl::string_view QuicReceiveTimestampSourcePolicyToString(
+    QuicReceiveTimestampSourcePolicy policy) {
+  switch (policy) {
+    case QuicReceiveTimestampSourcePolicy::kDefaultClockOnly:
+      return "kDefaultClockOnly";
+    case QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly:
+      return "kKernelTimestampsOnly";
+    case QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred:
+      return "kKernelTimestampsPreferred";
+  }
+  return "Unknown";
+}
+
+std::ostream& operator<<(std::ostream& os,
+                         QuicReceiveTimestampSourcePolicy policy) {
+  os << QuicReceiveTimestampSourcePolicyToString(policy);
+  return os;
 }
 
 #undef RETURN_STRING_LITERAL  // undef for jumbo builds

@@ -49,7 +49,9 @@ class QuicReceivedPacketManagerTest : public QuicTest {
   QuicReceivedPacketManagerTest() : received_manager_(&stats_) {
     clock_.AdvanceTime(QuicTime::Delta::FromSeconds(1));
     rtt_stats_.UpdateRtt(kMinRttMs, QuicTime::Delta::Zero(), QuicTime::Zero());
-    received_manager_.SaveReceiveTimestamps(kMaxReceiveTimestampsToSend);
+    received_manager_.SaveReceiveTimestamps(
+        kMaxReceiveTimestampsToSend,
+        QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   }
 
   void RecordPacketReceipt(uint64_t packet_number) {
@@ -60,11 +62,21 @@ class QuicReceivedPacketManagerTest : public QuicTest {
     RecordPacketReceipt(packet_number, receipt_time, ECN_NOT_ECT);
   }
 
-  void RecordPacketReceipt(uint64_t packet_number, QuicTime receipt_time,
-                           QuicEcnCodepoint ecn_codepoint) {
+  void RecordPacketReceipt(
+      uint64_t packet_number, QuicTime receipt_time,
+      QuicEcnCodepoint ecn_codepoint,
+      QuicTime kernel_receive_timestamp = QuicTime::Zero()) {
     QuicPacketHeader header;
     header.packet_number = QuicPacketNumber(packet_number);
-    received_manager_.RecordPacketReceived(header, receipt_time, ecn_codepoint);
+    received_manager_.RecordPacketReceived(header, receipt_time, ecn_codepoint,
+                                           kernel_receive_timestamp);
+  }
+
+  void RecordPacketReceiptWithKernelTimestamp(
+      uint64_t packet_number, QuicTime receipt_time,
+      QuicTime kernel_receive_timestamp) {
+    RecordPacketReceipt(packet_number, receipt_time, ECN_NOT_ECT,
+                        kernel_receive_timestamp);
   }
 
   bool HasPendingAck() {
@@ -99,9 +111,11 @@ class QuicReceivedPacketManagerTest : public QuicTest {
 TEST_F(QuicReceivedPacketManagerTest, DontWaitForPacketsBefore) {
   QuicPacketHeader header;
   header.packet_number = QuicPacketNumber(2u);
-  received_manager_.RecordPacketReceived(header, QuicTime::Zero(), ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, QuicTime::Zero(), ECN_NOT_ECT,
+                                         QuicTime::Zero());
   header.packet_number = QuicPacketNumber(7u);
-  received_manager_.RecordPacketReceived(header, QuicTime::Zero(), ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, QuicTime::Zero(), ECN_NOT_ECT,
+                                         QuicTime::Zero());
   EXPECT_TRUE(received_manager_.IsAwaitingPacket(QuicPacketNumber(3u)));
   EXPECT_TRUE(received_manager_.IsAwaitingPacket(QuicPacketNumber(6u)));
   received_manager_.DontWaitForPacketsBefore(QuicPacketNumber(4));
@@ -115,7 +129,8 @@ TEST_F(QuicReceivedPacketManagerTest, GetUpdatedAckFrame) {
   QuicTime two_ms =
       clock_.ApproximateNow() + QuicTime::Delta::FromMilliseconds(2);
   EXPECT_FALSE(received_manager_.ack_frame_updated());
-  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT,
+                                         QuicTime::Zero());
   EXPECT_TRUE(received_manager_.ack_frame_updated());
 
   QuicFrame ack = received_manager_.GetUpdatedAckFrame(clock_.ApproximateNow());
@@ -139,11 +154,14 @@ TEST_F(QuicReceivedPacketManagerTest, GetUpdatedAckFrame) {
   EXPECT_EQ(1u, ack.ack_frame->received_packet_times.size());
 
   header.packet_number = QuicPacketNumber(999u);
-  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT,
+                                         QuicTime::Zero());
   header.packet_number = QuicPacketNumber(4u);
-  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT,
+                                         QuicTime::Zero());
   header.packet_number = QuicPacketNumber(1000u);
-  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT);
+  received_manager_.RecordPacketReceived(header, two_ms, ECN_NOT_ECT,
+                                         QuicTime::Zero());
   EXPECT_TRUE(received_manager_.ack_frame_updated());
   ack = received_manager_.GetUpdatedAckFrame(two_ms);
   received_manager_.ResetAckStates();
@@ -203,7 +221,9 @@ TEST_F(QuicReceivedPacketManagerTest, TrimAckRangesEarly) {
 }
 
 TEST_F(QuicReceivedPacketManagerTest, TrimmedAckRangesRemovedFromTimestamps) {
-  received_manager_.SaveReceiveTimestamps(kMaxReceiveTimestampsToSend);
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   received_manager_.set_max_ack_ranges(2);
 
   RecordPacketReceipt(
@@ -366,11 +386,14 @@ TEST_F(QuicReceivedPacketManagerTest,
 
 TEST_F(QuicReceivedPacketManagerTest,
        ReceiveTimestampBasisLatchedOnlyWhenSavingTimestamps) {
-  received_manager_.SaveReceiveTimestamps(0);
+  received_manager_.SaveReceiveTimestamps(
+      0, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   RecordPacketReceipt(1, QuicTime::Zero() + QuicTime::Delta::FromSeconds(5));
   EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
 
-  received_manager_.SaveReceiveTimestamps(kMaxReceiveTimestampsToSend);
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   RecordPacketReceipt(2, QuicTime::Zero() + QuicTime::Delta::FromSeconds(20));
   ASSERT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
   EXPECT_EQ(QuicPacketNumber(2),
@@ -403,7 +426,9 @@ TEST_F(QuicReceivedPacketManagerTest, IgnoreTimestampsExceedingMaxDelta) {
 }
 
 TEST_F(QuicReceivedPacketManagerTest, SaveOutOfOrderPackets) {
-  received_manager_.SaveReceiveTimestamps(kMaxReceiveTimestampsToSend);
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   EXPECT_FALSE(received_manager_.ack_frame_updated());
   RecordPacketReceipt(1, clock_.ApproximateNow());
   EXPECT_TRUE(received_manager_.ack_frame_updated());
@@ -419,7 +444,8 @@ TEST_F(QuicReceivedPacketManagerTest, SaveOutOfOrderPackets) {
 
 TEST_F(QuicReceivedPacketManagerTest, EvictOldestTimestampsWhenLimitExceeded) {
   constexpr size_t kMaxTimestamps = 3;
-  received_manager_.SaveReceiveTimestamps(kMaxTimestamps);
+  received_manager_.SaveReceiveTimestamps(
+      kMaxTimestamps, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
 
   for (uint64_t i = 1; i <= 5; ++i) {
     RecordPacketReceipt(
@@ -435,26 +461,362 @@ TEST_F(QuicReceivedPacketManagerTest, EvictOldestTimestampsWhenLimitExceeded) {
 }
 
 TEST_F(QuicReceivedPacketManagerTest, TruncateExistingTimestampsOnLowerLimit) {
-  received_manager_.SaveReceiveTimestamps(5);
+  received_manager_.SaveReceiveTimestamps(
+      5, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   for (uint64_t i = 1; i <= 5; ++i) {
     RecordPacketReceipt(
         i, clock_.ApproximateNow() + QuicTime::Delta::FromMilliseconds(i));
   }
   EXPECT_EQ(5u, received_manager_.ack_frame().received_packet_times.size());
 
-  received_manager_.SaveReceiveTimestamps(2);
+  received_manager_.SaveReceiveTimestamps(
+      2, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   const auto& timestamps = received_manager_.ack_frame().received_packet_times;
   ASSERT_EQ(2u, timestamps.size());
   EXPECT_EQ(QuicPacketNumber(4), timestamps[0].first);
   EXPECT_EQ(QuicPacketNumber(5), timestamps[1].first);
 
-  received_manager_.SaveReceiveTimestamps(0);
+  received_manager_.SaveReceiveTimestamps(
+      0, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   EXPECT_FALSE(received_manager_.save_timestamps());
   EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
 
   RecordPacketReceipt(
       6, clock_.ApproximateNow() + QuicTime::Delta::FromMilliseconds(6));
   EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
+}
+
+TEST_F(QuicReceivedPacketManagerTest, DoNotRecordTimestampsWhenDisabled) {
+  received_manager_.SaveReceiveTimestamps(
+      0, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
+  ASSERT_FALSE(received_manager_.save_timestamps());
+  RecordPacketReceipt(1, clock_.ApproximateNow());
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+}
+
+TEST_F(QuicReceivedPacketManagerTest, DefaultClockOnlyIgnoresKernelTimestamps) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+
+  const QuicTime default_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  const QuicTime default_t2 = default_t1 + QuicTime::Delta::FromMilliseconds(5);
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  const QuicTime kernel_t2 = kernel_t1 + QuicTime::Delta::FromMilliseconds(20);
+
+  RecordPacketReceiptWithKernelTimestamp(1, default_t1, kernel_t1);
+  RecordPacketReceiptWithKernelTimestamp(2, default_t2, kernel_t2);
+
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kDefaultClock);
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(
+                  testing::Pair(QuicPacketNumber(1),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromSeconds(1))),
+                  testing::Pair(QuicPacketNumber(2),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromMilliseconds(1005)))));
+}
+
+TEST_F(QuicReceivedPacketManagerTest, KernelTimestampsOnlyUsesKernelClock) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+
+  const QuicTime default_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  const QuicTime default_t2 = default_t1 + QuicTime::Delta::FromMilliseconds(5);
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  const QuicTime kernel_t2 = kernel_t1 + QuicTime::Delta::FromMilliseconds(20);
+
+  RecordPacketReceiptWithKernelTimestamp(1, default_t1, kernel_t1);
+  RecordPacketReceiptWithKernelTimestamp(2, default_t2, kernel_t2);
+
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(
+                  testing::Pair(QuicPacketNumber(1),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromSeconds(1))),
+                  testing::Pair(QuicPacketNumber(2),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromMilliseconds(1020)))));
+
+  // ACK delay continues to use QuicClock receipt_time rather than the kernel
+  // timestamp.
+  QuicFrame ack = received_manager_.GetUpdatedAckFrame(
+      default_t2 + QuicTime::Delta::FromMilliseconds(3));
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(3),
+            ack.ack_frame->ack_delay_time);
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampsOnlySkipsMissingAndInvalidKernelTimestamps) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+
+  const QuicTime default_time =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  // Missing, negative, and infinite kernel timestamps do not record or latch
+  // the source.
+  RecordPacketReceiptWithKernelTimestamp(1, default_time, QuicTime::Zero());
+  RecordPacketReceiptWithKernelTimestamp(
+      2, default_time + QuicTime::Delta::FromMilliseconds(1),
+      QuicTime::Zero() - QuicTime::Delta::FromMicroseconds(100));
+  RecordPacketReceiptWithKernelTimestamp(
+      3, default_time + QuicTime::Delta::FromMilliseconds(2),
+      QuicTime::Infinite());
+  EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+
+  // Once a valid kernel timestamp arrives, source and basis latch.
+  const QuicTime kernel_t4 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  RecordPacketReceiptWithKernelTimestamp(
+      4, default_time + QuicTime::Delta::FromMilliseconds(3), kernel_t4);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  // A subsequent packet missing a kernel timestamp is skipped without falling
+  // back to the default clock.
+  RecordPacketReceiptWithKernelTimestamp(
+      5, default_time + QuicTime::Delta::FromMilliseconds(4), QuicTime::Zero());
+  RecordPacketReceiptWithKernelTimestamp(
+      6, default_time + QuicTime::Delta::FromMilliseconds(5),
+      kernel_t4 + QuicTime::Delta::FromMilliseconds(7));
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(
+                  testing::Pair(QuicPacketNumber(4),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromSeconds(1))),
+                  testing::Pair(QuicPacketNumber(6),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromMilliseconds(1007)))));
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampBasisReorderingClampingAndLimits) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  const QuicTime expected_basis = kernel_t1 - QuicTime::Delta::FromSeconds(1);
+
+  RecordPacketReceiptWithKernelTimestamp(1, QuicTime::Zero(), kernel_t1);
+  ASSERT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
+  EXPECT_EQ(*QuicReceiveTime::FromPeerTime(QuicTime::Delta::FromSeconds(1)),
+            received_manager_.ack_frame().received_packet_times[0].second);
+
+  received_manager_.ResetAckStates();
+
+  // Up to 1s earlier than the first packet is accepted.
+  RecordPacketReceiptWithKernelTimestamp(
+      2, QuicTime::Zero(), kernel_t1 - QuicTime::Delta::FromMilliseconds(500));
+  ASSERT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
+  EXPECT_EQ(
+      *QuicReceiveTime::FromPeerTime(QuicTime::Delta::FromMilliseconds(500)),
+      received_manager_.ack_frame().received_packet_times[0].second);
+
+  received_manager_.ResetAckStates();
+
+  // Earlier than the basis is ignored.
+  RecordPacketReceiptWithKernelTimestamp(
+      3, QuicTime::Zero(),
+      expected_basis - QuicTime::Delta::FromMicroseconds(1));
+  EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
+
+  // Exceeding the maximum safe delta is ignored.
+  constexpr QuicTime::Delta kMaxDelta = QuicTime::Delta::FromMicroseconds(
+      kMaxIetfVarInt - ((uint64_t{1} << kMaxReceiveTimestampsExponent) - 1));
+  RecordPacketReceiptWithKernelTimestamp(4, QuicTime::Zero(),
+                                         expected_basis + kMaxDelta);
+  ASSERT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
+  EXPECT_EQ(QuicPacketNumber(4),
+            received_manager_.ack_frame().received_packet_times[0].first);
+
+  RecordPacketReceiptWithKernelTimestamp(
+      5, QuicTime::Zero(),
+      expected_basis + kMaxDelta + QuicTime::Delta::FromMicroseconds(1));
+  EXPECT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampBasisClampedToZeroDoesNotRelatch) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+
+  // First packet at exactly 1s produces basis == QuicTime::Zero().
+  const QuicTime kernel_t1 = QuicTime::Zero() + QuicTime::Delta::FromSeconds(1);
+  RecordPacketReceiptWithKernelTimestamp(1, QuicTime::Zero(), kernel_t1);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+  ASSERT_EQ(1u, received_manager_.ack_frame().received_packet_times.size());
+  EXPECT_EQ(*QuicReceiveTime::FromPeerTime(QuicTime::Delta::FromSeconds(1)),
+            received_manager_.ack_frame().received_packet_times[0].second);
+
+  // Subsequent packet reuses the Zero() basis rather than re-latching.
+  RecordPacketReceiptWithKernelTimestamp(
+      2, QuicTime::Zero(), kernel_t1 + QuicTime::Delta::FromSeconds(5));
+  ASSERT_EQ(2u, received_manager_.ack_frame().received_packet_times.size());
+  EXPECT_EQ(*QuicReceiveTime::FromPeerTime(QuicTime::Delta::FromSeconds(6)),
+            received_manager_.ack_frame().received_packet_times[1].second);
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampsPreferredUsesKernelAndNeverMixesClocks) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+
+  const QuicTime default_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  RecordPacketReceiptWithKernelTimestamp(1, default_t1, kernel_t1);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  // Packet 2 lacks a kernel timestamp: skip it rather than mixing default_t2.
+  RecordPacketReceiptWithKernelTimestamp(
+      2, default_t1 + QuicTime::Delta::FromMilliseconds(5), QuicTime::Zero());
+  // Packet 3 has a kernel timestamp again: record it relative to kernel basis.
+  RecordPacketReceiptWithKernelTimestamp(
+      3, default_t1 + QuicTime::Delta::FromMilliseconds(10),
+      kernel_t1 + QuicTime::Delta::FromMilliseconds(30));
+
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(
+                  testing::Pair(QuicPacketNumber(1),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromSeconds(1))),
+                  testing::Pair(QuicPacketNumber(3),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromMilliseconds(1030)))));
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampsPreferredFallsBackToDefaultClockAndNeverSwitches) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+
+  const QuicTime default_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  // First packet has no kernel timestamp, so latch kDefaultClock.
+  RecordPacketReceiptWithKernelTimestamp(1, default_t1, QuicTime::Zero());
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kDefaultClock);
+
+  // Second packet has a kernel timestamp, but the latched default clock must
+  // still be used.
+  RecordPacketReceiptWithKernelTimestamp(
+      2, default_t1 + QuicTime::Delta::FromMilliseconds(5),
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500));
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kDefaultClock);
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(
+                  testing::Pair(QuicPacketNumber(1),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromSeconds(1))),
+                  testing::Pair(QuicPacketNumber(2),
+                                *QuicReceiveTime::FromPeerTime(
+                                    QuicTime::Delta::FromMilliseconds(1005)))));
+}
+
+TEST_F(QuicReceivedPacketManagerTest,
+       KernelTimestampsPreferredIgnoresBothInvalidWithoutLatching) {
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+
+  RecordPacketReceiptWithKernelTimestamp(1, QuicTime::Zero(), QuicTime::Zero());
+  RecordPacketReceiptWithKernelTimestamp(
+      2, QuicTime::Infinite(),
+      QuicTime::Zero() - QuicTime::Delta::FromMicroseconds(1));
+  EXPECT_TRUE(received_manager_.ack_frame().received_packet_times.empty());
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+
+  // A valid kernel timestamp latches kKernelTimestamp even when receipt_time is
+  // QuicTime::Zero().
+  const QuicTime kernel_t3 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(20);
+  RecordPacketReceiptWithKernelTimestamp(3, QuicTime::Zero(), kernel_t3);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+  EXPECT_THAT(received_manager_.ack_frame().received_packet_times,
+              testing::ElementsAre(testing::Pair(
+                  QuicPacketNumber(3), *QuicReceiveTime::FromPeerTime(
+                                           QuicTime::Delta::FromSeconds(1)))));
+}
+
+TEST_F(QuicReceivedPacketManagerTest, SaveReceiveTimestampsPolicyChanges) {
+  // Policy can be changed freely while source is still kUnknown.
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
+  received_manager_.SaveReceiveTimestamps(
+      kMaxReceiveTimestampsToSend,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kUnknown);
+
+  const QuicTime default_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(10);
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  RecordPacketReceiptWithKernelTimestamp(1, default_t1, kernel_t1);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  // Adjusting max_timestamps with the same policy is allowed.
+  received_manager_.SaveReceiveTimestamps(
+      4, QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  // Disabling with max_timestamps == 0 does not emit QUIC_BUG even with a
+  // different policy, and does not reset the latched source/basis.
+  received_manager_.SaveReceiveTimestamps(
+      0, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
+  EXPECT_FALSE(received_manager_.save_timestamps());
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  // Re-enabling with a different policy after latching emits QUIC_BUG and keeps
+  // the latched kernel source and basis.
+  EXPECT_QUIC_BUG(received_manager_.SaveReceiveTimestamps(
+                      4, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly),
+                  "Cannot change receive timestamp source policy");
+  EXPECT_EQ(received_manager_.receive_timestamp_source(),
+            QuicReceiveTimestampSource::kKernelTimestamp);
+
+  RecordPacketReceiptWithKernelTimestamp(
+      2, default_t1 + QuicTime::Delta::FromMilliseconds(5),
+      kernel_t1 + QuicTime::Delta::FromMilliseconds(25));
+  EXPECT_THAT(
+      received_manager_.ack_frame().received_packet_times,
+      testing::ElementsAre(testing::Pair(
+          QuicPacketNumber(2), *QuicReceiveTime::FromPeerTime(
+                                   QuicTime::Delta::FromMilliseconds(1025)))));
 }
 
 TEST_F(QuicReceivedPacketManagerTest, HasMissingPackets) {

@@ -83,12 +83,14 @@ class UberReceivedPacketManagerTest : public QuicTest {
                         QuicTime::Zero());
   }
 
-  void RecordPacketReceipt(EncryptionLevel decrypted_packet_level,
-                           uint64_t packet_number, QuicTime receipt_time) {
+  void RecordPacketReceipt(
+      EncryptionLevel decrypted_packet_level, uint64_t packet_number,
+      QuicTime receipt_time,
+      QuicTime kernel_receive_timestamp = QuicTime::Zero()) {
     QuicPacketHeader header;
     header.packet_number = QuicPacketNumber(packet_number);
     manager_->RecordPacketReceived(decrypted_packet_level, header, receipt_time,
-                                   ECN_NOT_ECT);
+                                   ECN_NOT_ECT, kernel_receive_timestamp);
   }
 
   bool HasPendingAck() {
@@ -164,7 +166,8 @@ TEST_F(UberReceivedPacketManagerTest, DontWaitForPacketsBefore) {
 
 TEST_F(UberReceivedPacketManagerTest, GetUpdatedAckFrame) {
   CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_CLIENT);
-  manager_->SaveReceiveTimestamps(1000);
+  manager_->SaveReceiveTimestamps(
+      1000, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
 
   QuicTime two_ms =
       clock_.ApproximateNow() + QuicTime::Delta::FromMilliseconds(2);
@@ -242,7 +245,8 @@ TEST_F(UberReceivedPacketManagerTest, LimitAckRanges) {
 
 TEST_F(UberReceivedPacketManagerTest, IgnoreOutOfOrderTimestamps) {
   CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_CLIENT);
-  manager_->SaveReceiveTimestamps(1000);
+  manager_->SaveReceiveTimestamps(
+      1000, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
 
   EXPECT_FALSE(manager_->IsAckFrameUpdated());
   RecordPacketReceipt(1, clock_.ApproximateNow());
@@ -259,8 +263,10 @@ TEST_F(UberReceivedPacketManagerTest, IgnoreOutOfOrderTimestamps) {
 }
 
 TEST_F(UberReceivedPacketManagerTest, CannotEnableTimestampsForNonIetfQuic) {
-  EXPECT_QUIC_BUG(manager_->SaveReceiveTimestamps(1000),
-                  "Trying to enable QUIC receive timestamps for non-IETF QUIC");
+  EXPECT_QUIC_BUG(
+      manager_->SaveReceiveTimestamps(
+          1000, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly),
+      "Trying to enable QUIC receive timestamps for non-IETF QUIC");
 }
 
 TEST_F(UberReceivedPacketManagerTest, OutOfOrderReceiptCausesAckSent) {
@@ -611,7 +617,8 @@ TEST_F(UberReceivedPacketManagerTest, ImmediateAckFrameTriggersAck) {
 TEST_F(UberReceivedPacketManagerTest,
        SaveTimestampsOnlyForApplicationDataPacketNumberSpace) {
   CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_SERVER);
-  manager_->SaveReceiveTimestamps(1000);
+  manager_->SaveReceiveTimestamps(
+      1000, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
 
   const QuicTime start_time = clock_.ApproximateNow();
   const QuicTime initial_time =
@@ -644,6 +651,37 @@ TEST_F(UberReceivedPacketManagerTest,
                *QuicReceiveTime::FromLocalTime(zero_rtt_time, expected_basis)),
           Pair(QuicPacketNumber(2),
                *QuicReceiveTime::FromLocalTime(one_rtt_time, expected_basis))));
+}
+
+TEST_F(UberReceivedPacketManagerTest,
+       ForwardsKernelTimestampsAndPolicyToApplicationData) {
+  CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_SERVER);
+  manager_->SaveReceiveTimestamps(
+      1000, QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+
+  const QuicTime start_time = clock_.ApproximateNow();
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(100);
+  const QuicTime kernel_t2 = kernel_t1 + QuicTime::Delta::FromMilliseconds(15);
+
+  RecordPacketReceipt(ENCRYPTION_INITIAL, 1, start_time, kernel_t1);
+  RecordPacketReceipt(ENCRYPTION_HANDSHAKE, 1, start_time, kernel_t1);
+  RecordPacketReceipt(ENCRYPTION_FORWARD_SECURE, 1, start_time, kernel_t1);
+  RecordPacketReceipt(ENCRYPTION_FORWARD_SECURE, 2,
+                      start_time + QuicTime::Delta::FromMilliseconds(2),
+                      kernel_t2);
+
+  const QuicTime expected_basis = kernel_t1 - QuicTime::Delta::FromSeconds(1);
+  EXPECT_THAT(manager_->GetAckFrame(INITIAL_DATA).received_packet_times,
+              IsEmpty());
+  EXPECT_THAT(manager_->GetAckFrame(HANDSHAKE_DATA).received_packet_times,
+              IsEmpty());
+  EXPECT_THAT(
+      manager_->GetAckFrame(APPLICATION_DATA).received_packet_times,
+      ElementsAre(Pair(QuicPacketNumber(1), *QuicReceiveTime::FromLocalTime(
+                                                kernel_t1, expected_basis)),
+                  Pair(QuicPacketNumber(2), *QuicReceiveTime::FromLocalTime(
+                                                kernel_t2, expected_basis))));
 }
 
 }  // namespace

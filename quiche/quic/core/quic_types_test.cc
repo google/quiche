@@ -47,5 +47,22 @@ TEST(QuicSSLConfigTest, Equality) {
   EXPECT_EQ(config1, config2);
 }
 
+TEST(QuicReceiveTimestampEnumsTest, Stringify) {
+  EXPECT_EQ(absl::StrCat(QuicReceiveTimestampSource::kUnknown), "kUnknown");
+  EXPECT_EQ(absl::StrCat(QuicReceiveTimestampSource::kDefaultClock),
+            "kDefaultClock");
+  EXPECT_EQ(absl::StrCat(QuicReceiveTimestampSource::kKernelTimestamp),
+            "kKernelTimestamp");
+
+  EXPECT_EQ(absl::StrCat(QuicReceiveTimestampSourcePolicy::kDefaultClockOnly),
+            "kDefaultClockOnly");
+  EXPECT_EQ(
+      absl::StrCat(QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly),
+      "kKernelTimestampsOnly");
+  EXPECT_EQ(absl::StrCat(
+                QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred),
+            "kKernelTimestampsPreferred");
+}
+
 }  // namespace
 }  // namespace quic

@@ -1580,9 +1580,10 @@ class QUICHE_EXPORT QuicConnection
   // Assumes that the supplied values are valid.
   void EnableIncomingReceiveTimestamps(uint32_t max_timestamps,
                                        uint32_t exponent = 0);
-  // Enables generating ACK_RECEIVE_TIMESTAMPS frames  if `max_timestamps > 0`.
-  void EnableOutgoingReceiveTimestamps(uint32_t max_timestamps,
-                                       uint32_t exponent = 0);
+  // Enables generating ACK_RECEIVE_TIMESTAMPS frames if `max_timestamps > 0`.
+  void EnableOutgoingReceiveTimestamps(
+      uint32_t max_timestamps, uint32_t exponent,
+      QuicReceiveTimestampSourcePolicy source_policy);
 
   // Returns true if the spin bit should be enabled per the RFC 9000 spin
   // participation guidance.
@@ -1758,7 +1759,8 @@ class QUICHE_EXPORT QuicConnection
     ReceivedPacketInfo(const QuicSocketAddress& destination_address,
                        const QuicSocketAddress& source_address,
                        QuicTime receipt_time, QuicByteCount length,
-                       QuicEcnCodepoint ecn_codepoint, uint32_t flow_label);
+                       QuicEcnCodepoint ecn_codepoint, uint32_t flow_label,
+                       QuicTime kernel_receive_timestamp = QuicTime::Zero());
 
     QuicSocketAddress destination_address;
     QuicSocketAddress source_address;
@@ -1781,7 +1783,10 @@ class QUICHE_EXPORT QuicConnection
     // on the preferred address. In this case, |destination_address| will
     // be overridden to the current default self address.
     QuicSocketAddress actual_destination_address;
-    // 8B remaining in the fourth cacheline.
+    // Kernel receive timestamp for this packet, or QuicTime::Zero() if
+    // unavailable. May come from a different clock than receipt_time.
+    QuicTime kernel_receive_timestamp = QuicTime::Zero();
+    // END FOURTH CACHELINE
   };
   static_assert(offsetof(ReceivedPacketInfo, received_bytes_counted) <= 192);
 

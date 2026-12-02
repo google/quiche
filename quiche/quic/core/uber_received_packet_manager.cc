@@ -67,15 +67,17 @@ const QuicFrame UberReceivedPacketManager::GetUpdatedAckFrame(
 
 void UberReceivedPacketManager::RecordPacketReceived(
     EncryptionLevel decrypted_packet_level, const QuicPacketHeader& header,
-    QuicTime receipt_time, QuicEcnCodepoint ecn_codepoint) {
+    QuicTime receipt_time, QuicEcnCodepoint ecn_codepoint,
+    QuicTime kernel_receive_timestamp) {
   if (!is_ietf_quic_) {
-    received_packet_managers_[0].RecordPacketReceived(header, receipt_time,
-                                                      ecn_codepoint);
+    received_packet_managers_[0].RecordPacketReceived(
+        header, receipt_time, ecn_codepoint, kernel_receive_timestamp);
     return;
   }
   received_packet_managers_[QuicUtils::GetPacketNumberSpace(
                                 decrypted_packet_level)]
-      .RecordPacketReceived(header, receipt_time, ecn_codepoint);
+      .RecordPacketReceived(header, receipt_time, ecn_codepoint,
+                            kernel_receive_timestamp);
 }
 
 void UberReceivedPacketManager::DontWaitForPacketsBefore(
@@ -221,14 +223,15 @@ void UberReceivedPacketManager::set_max_ack_ranges(size_t max_ack_ranges) {
   }
 }
 
-void UberReceivedPacketManager::SaveReceiveTimestamps(size_t max_timestamps) {
+void UberReceivedPacketManager::SaveReceiveTimestamps(
+    size_t max_timestamps, QuicReceiveTimestampSourcePolicy source_policy) {
   if (!is_ietf_quic_ && max_timestamps > 0) {
     QUIC_BUG(recv_timestamps_with_gquic)
         << "Trying to enable QUIC receive timestamps for non-IETF QUIC";
     return;
   }
   received_packet_managers_[APPLICATION_DATA].SaveReceiveTimestamps(
-      max_timestamps);
+      max_timestamps, source_policy);
 }
 
 void UberReceivedPacketManager::OnAckFrequencyFrame(

@@ -1501,7 +1501,8 @@ bool QuicConnection::OnPacketHeader(const QuicPacketHeader& header) {
   uber_received_packet_manager_.RecordPacketReceived(
       last_received_packet_info_.decrypted_level,
       last_received_packet_info_.header, receipt_time,
-      last_received_packet_info_.ecn_codepoint);
+      last_received_packet_info_.ecn_codepoint,
+      last_received_packet_info_.kernel_receive_timestamp);
   if (EnforceAntiAmplificationLimit() && !IsHandshakeConfirmed() &&
       !header.retry_token.empty() &&
       visitor_->ValidateToken(header.retry_token)) {
@@ -2926,7 +2927,8 @@ void QuicConnection::ProcessUdpPacket(
   }
   last_received_packet_info_ = ReceivedPacketInfo(
       packet_self_address, packet_peer_address, packet.receipt_time(),
-      packet.length(), packet.ecn_codepoint(), packet.ipv6_flow_label());
+      packet.length(), packet.ecn_codepoint(), packet.ipv6_flow_label(),
+      packet.kernel_receive_timestamp());
   current_packet_data_ = packet.data();
 
   if (!default_path_.self_address.IsInitialized()) {
@@ -5423,13 +5425,15 @@ QuicConnection::ReceivedPacketInfo::ReceivedPacketInfo(QuicTime receipt_time)
 QuicConnection::ReceivedPacketInfo::ReceivedPacketInfo(
     const QuicSocketAddress& destination_address,
     const QuicSocketAddress& source_address, QuicTime receipt_time,
-    QuicByteCount length, QuicEcnCodepoint ecn_codepoint, uint32_t flow_label)
+    QuicByteCount length, QuicEcnCodepoint ecn_codepoint, uint32_t flow_label,
+    QuicTime kernel_receive_timestamp)
     : destination_address(destination_address),
       source_address(source_address),
       receipt_time(receipt_time),
       length(length),
       ecn_codepoint(ecn_codepoint),
-      flow_label(flow_label) {}
+      flow_label(flow_label),
+      kernel_receive_timestamp(kernel_receive_timestamp) {}
 
 std::ostream& operator<<(std::ostream& os,
                          const QuicConnection::ReceivedPacketInfo& info) {
@@ -6572,8 +6576,9 @@ void QuicConnection::EnableIncomingReceiveTimestamps(uint32_t max_timestamps,
   framer_.set_local_receive_timestamps_exponent(exponent);
 }
 
-void QuicConnection::EnableOutgoingReceiveTimestamps(uint32_t max_timestamps,
-                                                     uint32_t exponent) {
+void QuicConnection::EnableOutgoingReceiveTimestamps(
+    uint32_t max_timestamps, uint32_t exponent,
+    QuicReceiveTimestampSourcePolicy source_policy) {
   if (max_timestamps == 0) {
     return;
   }
@@ -6590,7 +6595,8 @@ void QuicConnection::EnableOutgoingReceiveTimestamps(uint32_t max_timestamps,
   }
   max_timestamps = std::min(max_timestamps, kMaxReceiveTimestampsToSend);
 
-  uber_received_packet_manager_.SaveReceiveTimestamps(max_timestamps);
+  uber_received_packet_manager_.SaveReceiveTimestamps(max_timestamps,
+                                                      source_policy);
   framer_.set_peer_max_receive_timestamps_per_ack(max_timestamps);
   framer_.set_peer_receive_timestamps_exponent(exponent);
 }

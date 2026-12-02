@@ -17,6 +17,7 @@
 #include "quiche/quic/core/quic_connection_stats.h"
 #include "quiche/quic/core/quic_constants.h"
 #include "quiche/quic/core/quic_packet_number.h"
+#include "quiche/quic/core/quic_receive_time.h"
 #include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/platform/api/quic_bug_tracker.h"
@@ -52,6 +53,10 @@ constexpr QuicTime::Delta kMaxOutgoingReceiveTimestamp =
 // timestamp basis by a small fixed duration listed below.
 constexpr QuicTime::Delta kInitialReceiveTimestampOffset =
     QuicTime::Delta::FromSeconds(1);
+
+bool IsValidReceiveTimestamp(QuicTime timestamp) {
+  return timestamp > QuicTime::Zero() && timestamp != QuicTime::Infinite();
+}
 }  // namespace
 
 QuicReceivedPacketManager::QuicReceivedPacketManager()
@@ -96,7 +101,7 @@ void QuicReceivedPacketManager::SetFromConfig(const QuicConfig& config,
 
 void QuicReceivedPacketManager::RecordPacketReceived(
     const QuicPacketHeader& header, QuicTime receipt_time,
-    const QuicEcnCodepoint ecn) {
+    const QuicEcnCodepoint ecn, QuicTime kernel_receive_timestamp) {
   const QuicPacketNumber packet_number = header.packet_number;
   QUICHE_DCHECK(IsAwaitingPacket(packet_number))
       << " packet_number:" << packet_number;
@@ -126,7 +131,8 @@ void QuicReceivedPacketManager::RecordPacketReceived(
   }
   ack_frame_.packets.Add(packet_number);
   MaybeTrimAckRanges();
-  MaybeRecordReceiveTimestamp(packet_number, receipt_time);
+  MaybeRecordReceiveTimestamp(packet_number, receipt_time,
+                              kernel_receive_timestamp);
 
   if (ecn == ECN_CE && !last_packet_was_ce_marked_) {
     changed_to_ce_marked_ = true;
@@ -168,29 +174,36 @@ void QuicReceivedPacketManager::MaybeTrimAckRanges() {
 }
 
 void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
-    QuicPacketNumber packet_number, QuicTime receipt_time) {
+    QuicPacketNumber packet_number, QuicTime receipt_time,
+    QuicTime kernel_receive_timestamp) {
   if (!save_timestamps()) {
     return;
   }
-  if (receipt_time <= QuicTime::Zero() ||
-      receipt_time == QuicTime::Infinite()) {
-    QUIC_DLOG(WARNING) << "Invalid receive timestamp: "
-                       << receipt_time.ToDebuggingValue();
+  if (!MaybeInitializeReceiveTimestampSource(receipt_time,
+                                             kernel_receive_timestamp)) {
     return;
-  }
-  if (!receive_timestamp_basis_.has_value()) {
-    receive_timestamp_basis_ = std::max(
-        QuicTime::Zero(), receipt_time - kInitialReceiveTimestampOffset);
   }
 
-  std::optional<QuicReceiveTime> receive_time =
-      QuicReceiveTime::FromLocalTime(receipt_time, *receive_timestamp_basis_);
-  if (!receive_time.has_value()) {
-    QUIC_DLOG(WARNING) << "Receive time earlier than timestamp basis: "
-                       << receipt_time.ToDebuggingValue() << " < "
-                       << receive_timestamp_basis_->ToDebuggingValue();
+  const QuicTime timestamp =
+      receive_timestamp_source_ == QuicReceiveTimestampSource::kKernelTimestamp
+          ? kernel_receive_timestamp
+          : receipt_time;
+  if (!IsValidReceiveTimestamp(timestamp)) {
+    QUIC_DLOG(WARNING) << "Invalid receive timestamp ("
+                       << receive_timestamp_source_
+                       << "): " << timestamp.ToDebuggingValue();
     return;
   }
+  std::optional<QuicReceiveTime> receive_time =
+      QuicReceiveTime::FromLocalTime(timestamp, receive_timestamp_basis_);
+  if (!receive_time.has_value()) {
+    QUIC_DLOG(WARNING) << "Receive time (" << receive_timestamp_source_
+                       << ") earlier than timestamp basis: "
+                       << timestamp.ToDebuggingValue() << " < "
+                       << receive_timestamp_basis_.ToDebuggingValue();
+    return;
+  }
+
   if (receive_time->raw_value() > kMaxOutgoingReceiveTimestamp) {
     QUIC_DLOG(WARNING) << "Receive time exceeds maximum representable delta: "
                        << receive_time->ToDebuggingValue() << " > "
@@ -218,6 +231,52 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
   }
   ack_frame_.received_packet_times.push_back(
       std::make_pair(packet_number, *receive_time));
+}
+
+bool QuicReceivedPacketManager::MaybeInitializeReceiveTimestampSource(
+    QuicTime receipt_time, QuicTime kernel_receive_timestamp) {
+  if (receive_timestamp_source_ != QuicReceiveTimestampSource::kUnknown) {
+    return true;
+  }
+  switch (receive_timestamp_source_policy_) {
+    case QuicReceiveTimestampSourcePolicy::kDefaultClockOnly:
+      if (!IsValidReceiveTimestamp(receipt_time)) {
+        QUIC_DLOG(WARNING) << "Invalid receive timestamp: "
+                           << receipt_time.ToDebuggingValue();
+        return false;
+      }
+      receive_timestamp_source_ = QuicReceiveTimestampSource::kDefaultClock;
+      break;
+    case QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly:
+      if (!IsValidReceiveTimestamp(kernel_receive_timestamp)) {
+        QUIC_DLOG(WARNING) << "Missing or invalid kernel receive timestamp: "
+                           << kernel_receive_timestamp.ToDebuggingValue();
+        return false;
+      }
+      receive_timestamp_source_ = QuicReceiveTimestampSource::kKernelTimestamp;
+      break;
+    case QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred:
+      if (IsValidReceiveTimestamp(kernel_receive_timestamp)) {
+        receive_timestamp_source_ =
+            QuicReceiveTimestampSource::kKernelTimestamp;
+      } else if (IsValidReceiveTimestamp(receipt_time)) {
+        receive_timestamp_source_ = QuicReceiveTimestampSource::kDefaultClock;
+      } else {
+        QUIC_DLOG(WARNING) << "Invalid receive timestamps (default: "
+                           << receipt_time.ToDebuggingValue() << ", kernel: "
+                           << kernel_receive_timestamp.ToDebuggingValue()
+                           << ")";
+        return false;
+      }
+      break;
+  }
+  const QuicTime initial_timestamp =
+      receive_timestamp_source_ == QuicReceiveTimestampSource::kKernelTimestamp
+          ? kernel_receive_timestamp
+          : receipt_time;
+  receive_timestamp_basis_ = std::max(
+      QuicTime::Zero(), initial_timestamp - kInitialReceiveTimestampOffset);
+  return true;
 }
 
 bool QuicReceivedPacketManager::IsMissing(QuicPacketNumber packet_number) {
@@ -526,7 +585,18 @@ void QuicReceivedPacketManager::OnAckFrequencyFrame(
   reordering_threshold_ = frame.reordering_threshold;
 }
 
-void QuicReceivedPacketManager::SaveReceiveTimestamps(size_t max_timestamps) {
+void QuicReceivedPacketManager::SaveReceiveTimestamps(
+    size_t max_timestamps, QuicReceiveTimestampSourcePolicy source_policy) {
+  if (receive_timestamp_source() == QuicReceiveTimestampSource::kUnknown) {
+    receive_timestamp_source_policy_ = source_policy;
+  } else if (max_timestamps > 0 &&
+             source_policy != receive_timestamp_source_policy_) {
+    QUIC_BUG(quic_rpm_receive_timestamp_policy_changed)
+        << "Cannot change receive timestamp source policy from "
+        << receive_timestamp_source_policy_ << " to " << source_policy
+        << " after source " << receive_timestamp_source()
+        << " has already been latched.";
+  }
   max_timestamps_ = max_timestamps;
   if (ack_frame_.received_packet_times.size() > max_timestamps_) {
     ack_frame_.received_packet_times.erase(

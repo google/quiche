@@ -36,7 +36,8 @@ class QUICHE_EXPORT UberReceivedPacketManager {
   void RecordPacketReceived(EncryptionLevel decrypted_packet_level,
                             const QuicPacketHeader& header,
                             QuicTime receipt_time,
-                            QuicEcnCodepoint ecn_codepoint);
+                            QuicEcnCodepoint ecn_codepoint,
+                            QuicTime kernel_receive_timestamp);
 
   // Retrieves a frame containing a QuicAckFrame. The ack frame must be
   // serialized before another packet is received, or it will change.
@@ -93,7 +94,8 @@ class QUICHE_EXPORT UberReceivedPacketManager {
 
   void OnAckFrequencyFrame(const QuicAckFrequencyFrame& frame);
 
-  void SaveReceiveTimestamps(size_t max_timestamps);
+  void SaveReceiveTimestamps(size_t max_timestamps,
+                             QuicReceiveTimestampSourcePolicy source_policy);
 
  private:
   friend class test::QuicConnectionPeer;

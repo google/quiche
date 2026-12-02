@@ -885,16 +885,25 @@ class QuicConnectionTest : public QuicTestWithParam<TestParams> {
                                              ecn_codepoint);
   }
 
+  size_t ProcessFramePacketAtLevelWithKernelTimestamp(
+      uint64_t number, QuicFrame frame, EncryptionLevel level,
+      QuicTime kernel_receive_timestamp) {
+    QuicFrames frames;
+    frames.push_back(frame);
+    return ProcessFramesPacketAtLevelWithEcn(number, frames, level, ECN_NOT_ECT,
+                                             kernel_receive_timestamp);
+  }
+
   size_t ProcessFramesPacketAtLevel(uint64_t number, QuicFrames frames,
                                     EncryptionLevel level) {
     return ProcessFramesPacketAtLevelWithEcn(number, frames, level,
                                              ECN_NOT_ECT);
   }
 
-  size_t ProcessFramesPacketAtLevelWithEcn(uint64_t number,
-                                           const QuicFrames& frames,
-                                           EncryptionLevel level,
-                                           QuicEcnCodepoint ecn_codepoint) {
+  size_t ProcessFramesPacketAtLevelWithEcn(
+      uint64_t number, const QuicFrames& frames, EncryptionLevel level,
+      QuicEcnCodepoint ecn_codepoint,
+      QuicTime kernel_receive_timestamp = QuicTime::Zero()) {
     QuicPacketHeader header = ConstructPacketHeader(number, level);
     // Set the correct encryption level and encrypter on peer_creator and
     // peer_framer, respectively.
@@ -920,7 +929,9 @@ class QuicConnectionTest : public QuicTestWithParam<TestParams> {
     connection_.ProcessUdpPacket(
         kSelfAddress, kPeerAddress,
         QuicReceivedPacket(buffer, encrypted_length, clock_.Now(), false, 0,
-                           true, nullptr, 0, false, ecn_codepoint));
+                           true, nullptr, 0, false, ecn_codepoint,
+                           /*tos=*/std::nullopt, /*ipv6_flow_label=*/0,
+                           kernel_receive_timestamp));
     if (connection_.GetSendAlarm()->IsSet()) {
       connection_.GetSendAlarm()->Fire();
     }
@@ -20829,8 +20840,9 @@ TEST_P(QuicConnectionTest,
       ENCRYPTION_FORWARD_SECURE,
       std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
-  connection_.EnableOutgoingReceiveTimestamps(/*max_timestamps=*/16,
-                                              /*exponent=*/6);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/16, /*exponent=*/6,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(16);
   writer_->framer()->framer()->set_local_receive_timestamps_exponent(6);
 
@@ -20870,8 +20882,9 @@ TEST_P(QuicConnectionTest,
       ENCRYPTION_FORWARD_SECURE,
       std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
-  connection_.EnableOutgoingReceiveTimestamps(/*max_timestamps=*/4,
-                                              /*exponent=*/0);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/4, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(100);
 
   EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
@@ -20906,8 +20919,9 @@ TEST_P(QuicConnectionTest, EnableOutgoingReceiveTimestampsClampsToMaxToSend) {
       ENCRYPTION_FORWARD_SECURE,
       std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
-  connection_.EnableOutgoingReceiveTimestamps(/*max_timestamps=*/100,
-                                              /*exponent=*/0);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/100, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(100);
 
   EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
@@ -20941,8 +20955,9 @@ TEST_P(QuicConnectionTest, EnableOutgoingReceiveTimestampsZeroIsNoOp) {
       ENCRYPTION_FORWARD_SECURE,
       std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
-  connection_.EnableOutgoingReceiveTimestamps(/*max_timestamps=*/0,
-                                              /*exponent=*/6);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/0, /*exponent=*/6,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
 
   EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
   EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(2);
@@ -20965,7 +20980,8 @@ TEST_P(QuicConnectionTest, EnableOutgoingReceiveTimestampsExponentBoundary) {
 
   EXPECT_QUIC_BUG(
       connection_.EnableOutgoingReceiveTimestamps(
-          16, kMaxReceiveTimestampsExponent + 1),
+          16, kMaxReceiveTimestampsExponent + 1,
+          QuicReceiveTimestampSourcePolicy::kDefaultClockOnly),
       "Trying to enable sending receive timestamps with an invalid exponent");
 
   EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
@@ -20979,8 +20995,9 @@ TEST_P(QuicConnectionTest, EnableOutgoingReceiveTimestampsExponentBoundary) {
   writer_->framer()->framer()->set_local_receive_timestamps_exponent(
       kMaxReceiveTimestampsExponent);
 
-  connection_.EnableOutgoingReceiveTimestamps(16,
-                                              kMaxReceiveTimestampsExponent);
+  connection_.EnableOutgoingReceiveTimestamps(
+      16, kMaxReceiveTimestampsExponent,
+      QuicReceiveTimestampSourcePolicy::kDefaultClockOnly);
   ProcessDataPacket(2);
   EXPECT_FALSE(connection_.GetUpdatedAckFrame()
                    .ack_frame->received_packet_times.empty());
@@ -20992,13 +21009,136 @@ TEST_P(QuicConnectionTest, EnableOutgoingReceiveTimestampsNonIetfQuicBug) {
     return;
   }
 
-  EXPECT_QUIC_BUG(connection_.EnableOutgoingReceiveTimestamps(16, 6),
-                  "Trying to enable QUIC receive timestamps for non-IETF QUIC");
+  EXPECT_QUIC_BUG(
+      connection_.EnableOutgoingReceiveTimestamps(
+          16, 6, QuicReceiveTimestampSourcePolicy::kDefaultClockOnly),
+      "Trying to enable QUIC receive timestamps for non-IETF QUIC");
 
   EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(1);
   ProcessDataPacket(1);
   EXPECT_TRUE(connection_.GetUpdatedAckFrame()
                   .ack_frame->received_packet_times.empty());
+}
+
+TEST_P(QuicConnectionTest,
+       EnableOutgoingReceiveTimestampsUsesKernelTimestamps) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+
+  connection_.SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/16, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+  writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(16);
+
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+
+  const QuicTime kernel_t1 =
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500);
+  const QuicTime kernel_t2 = kernel_t1 + QuicTime::Delta::FromMicroseconds(360);
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(100));
+  ProcessFramePacketAtLevelWithKernelTimestamp(
+      1, QuicFrame(QuicPingFrame()), ENCRYPTION_FORWARD_SECURE, kernel_t1);
+  // Advance MockClock by a different delta (50us) than the kernel timestamp
+  // delta (360us) to verify kernel timestamps are serialized.
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(50));
+  ProcessFramePacketAtLevelWithKernelTimestamp(
+      2, QuicFrame(QuicPingFrame()), ENCRYPTION_FORWARD_SECURE, kernel_t2);
+  if (connection_.GetAckAlarm()->IsSet()) {
+    connection_.GetAckAlarm()->Fire();
+  }
+
+  ASSERT_EQ(1u, writer_->ack_frames().size());
+  const QuicAckFrame& ack = writer_->ack_frames()[0];
+  EXPECT_THAT(
+      ack.received_packet_times,
+      ElementsAre(
+          testing::Pair(QuicPacketNumber(2),
+                        *QuicReceiveTime::FromPeerTime(
+                            QuicTime::Delta::FromMicroseconds(1000360))),
+          testing::Pair(QuicPacketNumber(1),
+                        *QuicReceiveTime::FromPeerTime(
+                            QuicTime::Delta::FromMicroseconds(1000000)))));
+}
+
+TEST_P(QuicConnectionTest,
+       EnableOutgoingReceiveTimestampsKernelOnlyOmitsWhenUnavailable) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+
+  connection_.SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/16, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly);
+  writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(16);
+
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(100));
+  ProcessFramePacketAtLevelWithKernelTimestamp(1, QuicFrame(QuicPingFrame()),
+                                               ENCRYPTION_FORWARD_SECURE,
+                                               QuicTime::Zero());
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(150));
+  ProcessFramePacketAtLevelWithKernelTimestamp(2, QuicFrame(QuicPingFrame()),
+                                               ENCRYPTION_FORWARD_SECURE,
+                                               QuicTime::Zero());
+  if (connection_.GetAckAlarm()->IsSet()) {
+    connection_.GetAckAlarm()->Fire();
+  }
+
+  ASSERT_EQ(1u, writer_->ack_frames().size());
+  EXPECT_TRUE(writer_->ack_frames()[0].received_packet_times.empty());
+}
+
+TEST_P(QuicConnectionTest,
+       EnableOutgoingReceiveTimestampsKernelPreferredFallsBackToDefaultClock) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+
+  connection_.SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.EnableOutgoingReceiveTimestamps(
+      /*max_timestamps=*/16, /*exponent=*/0,
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred);
+  writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(16);
+
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(100));
+  ProcessFramePacketAtLevelWithKernelTimestamp(1, QuicFrame(QuicPingFrame()),
+                                               ENCRYPTION_FORWARD_SECURE,
+                                               QuicTime::Zero());
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(150));
+  ProcessFramePacketAtLevelWithKernelTimestamp(
+      2, QuicFrame(QuicPingFrame()), ENCRYPTION_FORWARD_SECURE,
+      QuicTime::Zero() + QuicTime::Delta::FromSeconds(500));
+  if (connection_.GetAckAlarm()->IsSet()) {
+    connection_.GetAckAlarm()->Fire();
+  }
+
+  ASSERT_EQ(1u, writer_->ack_frames().size());
+  const QuicAckFrame& ack = writer_->ack_frames()[0];
+  EXPECT_THAT(
+      ack.received_packet_times,
+      ElementsAre(
+          testing::Pair(QuicPacketNumber(2),
+                        *QuicReceiveTime::FromPeerTime(
+                            QuicTime::Delta::FromMicroseconds(1000150))),
+          testing::Pair(QuicPacketNumber(1),
+                        *QuicReceiveTime::FromPeerTime(
+                            QuicTime::Delta::FromMicroseconds(1000000)))));
 }
 
 TEST_P(QuicConnectionTest,
