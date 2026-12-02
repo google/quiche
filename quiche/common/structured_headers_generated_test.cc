@@ -18,7 +18,7 @@
 // being automatically translated from the JSON source to C++ unit tests. Please
 // do not modify, as the contents will be overwritten when this is re-generated.
 
-// Generated on 2026-12-01 from structured-field-tests.git @
+// Generated from structured-field-tests.git @
 // d2631437ac370a3a231be9f1d71aa8bfbf91a007.
 
 namespace quiche {
