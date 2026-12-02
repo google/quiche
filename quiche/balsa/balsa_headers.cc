@@ -339,29 +339,26 @@ void BalsaHeaders::MaybeClearSpecialHeaderValues(absl::string_view key) {
 
 // Removes all keys value pairs with key 'key' starting at 'start'.
 void BalsaHeaders::RemoveAllOfHeaderStartingAt(absl::string_view key,
-                                               HeaderLines::iterator start) {
+                                               HeaderLines::size_type start) {
   MaybeClearSpecialHeaderValues(key);
-  while (start != header_lines_.end()) {
-    start->skip = true;
+  while (start < header_lines_.size()) {
+    header_lines_[start].skip = true;
     ++header_lines_removed_;
-    ++start;
-    start = GetHeaderLinesIterator(key, start);
+    start = GetHeaderLineIndex(key, start + 1);
   }
 }
 
 void BalsaHeaders::ReplaceOrAppendHeader(absl::string_view key,
                                          absl::string_view value) {
-  const HeaderLines::iterator end = header_lines_.end();
-  const HeaderLines::iterator begin = header_lines_.begin();
-  HeaderLines::iterator i = GetHeaderLinesIterator(key, begin);
-  if (i != end) {
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  if (i != header_lines_.size()) {
     // First, remove all of the header lines including this one.  We want to
     // remove before replacing, in case our replacement ends up being appended
     // at the end (and thus would be removed by this call)
     RemoveAllOfHeaderStartingAt(key, i);
     // Now, take the first instance and replace it.  This will remove the
     // 'skipped' tag if the replacement is done in-place.
-    AddAndMakeDescription(key, value, &(*i));
+    AddAndMakeDescription(key, value, &header_lines_[i]);
     return;
   }
   AppendHeader(key, value);
@@ -376,27 +373,28 @@ void BalsaHeaders::AppendHeader(absl::string_view key,
 
 void BalsaHeaders::AppendToHeader(absl::string_view key,
                                   absl::string_view value) {
-  HeaderLines::iterator i = GetHeaderLinesIterator(key, header_lines_.begin());
-  if (i == header_lines_.end()) {
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  if (i == header_lines_.size()) {
     // The header did not exist already.  Instead of appending to an existing
     // header simply append the key/value pair to the headers.
     AppendHeader(key, value);
     return;
   }
-  HeaderLineDescription hld = *i;
+  HeaderLineDescription hld = header_lines_[i];
 
   AppendAndMakeDescription(key, value, &hld);
 
   // Invalidate the old header line and add the new one.
-  i->skip = true;
+  header_lines_[i].skip = true;
   ++header_lines_removed_;
   header_lines_.push_back(hld);
 }
 
 void BalsaHeaders::AppendToHeaderWithCommaAndSpace(absl::string_view key,
                                                    absl::string_view value) {
-  HeaderLines::iterator i = GetHeaderLinesIteratorForLastMultivaluedHeader(key);
-  if (i == header_lines_.end()) {
+  const HeaderLines::size_type i =
+      GetHeaderLineIndexForLastMultivaluedHeader(key);
+  if (i == header_lines_.size()) {
     // The header did not exist already. Instead of appending to an existing
     // header simply append the key/value pair to the headers. No extra
     // space will be added before the value.
@@ -406,11 +404,11 @@ void BalsaHeaders::AppendToHeaderWithCommaAndSpace(absl::string_view key,
 
   std::string space_and_value = absl::StrCat(" ", value);
 
-  HeaderLineDescription hld = *i;
+  HeaderLineDescription hld = header_lines_[i];
   AppendAndMakeDescription(key, space_and_value, &hld);
 
   // Invalidate the old header line and add the new one.
-  i->skip = true;
+  header_lines_[i].skip = true;
   ++header_lines_removed_;
   header_lines_.push_back(hld);
 }
@@ -427,45 +425,41 @@ absl::string_view BalsaHeaders::GetHeader(absl::string_view key) const {
       << "Header '" << key << "' may consist of multiple lines. Do not "
       << "use BalsaHeaders::GetHeader() or you may be missing some of its "
       << "values.";
-  const HeaderLines::const_iterator end = header_lines_.end();
-  HeaderLines::const_iterator i = GetConstHeaderLinesIterator(key);
-  if (i == end) {
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  if (i == header_lines_.size()) {
     return absl::string_view();
   }
-  return GetValueFromHeaderLineDescription(*i);
+  return GetValueFromHeaderLineDescription(header_lines_[i]);
 }
 
 BalsaHeaders::const_header_lines_iterator BalsaHeaders::GetHeaderPosition(
     absl::string_view key) const {
-  const HeaderLines::const_iterator end = header_lines_.end();
-  HeaderLines::const_iterator i = GetConstHeaderLinesIterator(key);
-  if (i == end) {
-    // TODO(tgreer) Convert from HeaderLines::const_iterator to
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  if (i == header_lines_.size()) {
+    // TODO(tgreer) Convert from HeaderLines::size_type to
     // const_header_lines_iterator without calling lines().end(), which is
     // nontrivial. Look for other needless calls to lines().end(), or make
     // lines().end() trivial.
     return lines().end();
   }
 
-  return const_header_lines_iterator(this, (i - header_lines_.begin()));
+  return const_header_lines_iterator(this, i);
 }
 
 BalsaHeaders::const_header_lines_key_iterator BalsaHeaders::GetIteratorForKey(
     absl::string_view key) const {
-  HeaderLines::const_iterator i = GetConstHeaderLinesIterator(key);
-  if (i == header_lines_.end()) {
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  if (i == header_lines_.size()) {
     return header_lines_key_end();
   }
 
-  return const_header_lines_key_iterator(this, (i - header_lines_.begin()),
-                                         key);
+  return const_header_lines_key_iterator(this, i, key);
 }
 
-BalsaHeaders::HeaderLines::const_iterator
-BalsaHeaders::GetConstHeaderLinesIterator(absl::string_view key) const {
-  const HeaderLines::const_iterator end = header_lines_.end();
-  for (HeaderLines::const_iterator i = header_lines_.begin(); i != end; ++i) {
-    const HeaderLineDescription& line = *i;
+BalsaHeaders::HeaderLines::size_type BalsaHeaders::GetHeaderLineIndex(
+    absl::string_view key, HeaderLines::size_type start) const {
+  for (HeaderLines::size_type i = start; i < header_lines_.size(); ++i) {
+    const HeaderLineDescription& line = header_lines_[i];
     if (line.skip) {
       continue;
     }
@@ -477,36 +471,15 @@ BalsaHeaders::GetConstHeaderLinesIterator(absl::string_view key) const {
       return i;
     }
   }
-  return end;
+  return header_lines_.size();
 }
 
-BalsaHeaders::HeaderLines::iterator BalsaHeaders::GetHeaderLinesIterator(
-    absl::string_view key, BalsaHeaders::HeaderLines::iterator start) {
-  const HeaderLines::iterator end = header_lines_.end();
-  for (HeaderLines::iterator i = start; i != end; ++i) {
-    const HeaderLineDescription& line = *i;
-    if (line.skip) {
-      continue;
-    }
-    const absl::string_view current_key(
-        GetPtr(line.buffer_base_idx) + line.first_char_idx,
-        line.key_end_idx - line.first_char_idx);
-    if (absl::EqualsIgnoreCase(current_key, key)) {
-      QUICHE_DCHECK_GE(line.last_char_idx, line.value_begin_idx);
-      return i;
-    }
-  }
-  return end;
-}
-
-BalsaHeaders::HeaderLines::iterator
-BalsaHeaders::GetHeaderLinesIteratorForLastMultivaluedHeader(
-    absl::string_view key) {
-  const HeaderLines::iterator end = header_lines_.end();
-  HeaderLines::iterator last_found_match;
-  bool found_a_match = false;
-  for (HeaderLines::iterator i = header_lines_.begin(); i != end; ++i) {
-    const HeaderLineDescription& line = *i;
+BalsaHeaders::HeaderLines::size_type
+BalsaHeaders::GetHeaderLineIndexForLastMultivaluedHeader(
+    absl::string_view key) const {
+  HeaderLines::size_type last_found_match = header_lines_.size();
+  for (HeaderLines::size_type i = 0; i < header_lines_.size(); ++i) {
+    const HeaderLineDescription& line = header_lines_[i];
     if (line.skip) {
       continue;
     }
@@ -516,10 +489,9 @@ BalsaHeaders::GetHeaderLinesIteratorForLastMultivaluedHeader(
     if (absl::EqualsIgnoreCase(current_key, key)) {
       QUICHE_DCHECK_GE(line.last_char_idx, line.value_begin_idx);
       last_found_match = i;
-      found_a_match = true;
     }
   }
-  return (found_a_match ? last_found_match : end);
+  return last_found_match;
 }
 
 void BalsaHeaders::GetAllOfHeader(absl::string_view key,
@@ -655,8 +627,8 @@ void BalsaHeaders::RemoveAllOfHeaderInList(const HeaderTokenList& keys) {
 }
 
 void BalsaHeaders::RemoveAllOfHeader(absl::string_view key) {
-  HeaderLines::iterator it = GetHeaderLinesIterator(key, header_lines_.begin());
-  RemoveAllOfHeaderStartingAt(key, it);
+  const HeaderLines::size_type i = GetHeaderLineIndex(key);
+  RemoveAllOfHeaderStartingAt(key, i);
 }
 
 void BalsaHeaders::RemoveAllHeadersWithPrefix(absl::string_view prefix) {
@@ -779,10 +751,9 @@ size_t BalsaHeaders::RemoveValue(absl::string_view key,
   size_t removals = 0;
 
   // Iterate over all header lines matching key with skip=false.
-  for (HeaderLines::iterator it =
-           GetHeaderLinesIterator(key, header_lines_.begin());
-       it != header_lines_.end(); it = GetHeaderLinesIterator(key, ++it)) {
-    HeaderLineDescription* line = &(*it);
+  for (HeaderLines::size_type i = GetHeaderLineIndex(key);
+       i != header_lines_.size(); i = GetHeaderLineIndex(key, i + 1)) {
+    HeaderLineDescription* line = &header_lines_[i];
 
     // If needle given to us is longer than this header, don't consider it.
     if (line->ValuesLength() < needle.size()) {
@@ -1164,21 +1135,16 @@ void BalsaHeaders::SetResponseReasonPhrase(absl::string_view reason) {
 }
 
 void BalsaHeaders::RemoveLastTokenFromHeaderValue(absl::string_view key) {
-  BalsaHeaders::HeaderLines::iterator it =
-      GetHeaderLinesIterator(key, header_lines_.begin());
-  if (it == header_lines_.end()) {
+  const HeaderLines::size_type idx =
+      GetHeaderLineIndexForLastMultivaluedHeader(key);
+  if (idx == header_lines_.size()) {
     QUICHE_DLOG(WARNING)
         << "Attempting to remove last token from a non-existent "
         << "header \"" << key << "\"";
     return;
   }
 
-  // Find the last line with that key.
-  BalsaHeaders::HeaderLines::iterator header_line;
-  do {
-    header_line = it;
-    it = GetHeaderLinesIterator(key, it + 1);
-  } while (it != header_lines_.end());
+  HeaderLineDescription* header_line = &header_lines_[idx];
 
   // Tokenize just that line.
   BalsaHeaders::HeaderTokenList tokens;

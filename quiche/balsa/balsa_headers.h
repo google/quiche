@@ -605,7 +605,7 @@ class QUICHE_EXPORT BalsaHeaders : public HeaderApi {
 
   // Determine if a given header is present.  Case-insensitive.
   inline bool HasHeader(absl::string_view key) const override {
-    return GetConstHeaderLinesIterator(key) != header_lines_.end();
+    return GetHeaderLineIndex(key) != header_lines_.size();
   }
 
   // Goes through all headers with key 'key' and checks to see if one of the
@@ -1119,18 +1119,19 @@ class QUICHE_EXPORT BalsaHeaders : public HeaderApi {
   void AppendAndMakeDescription(absl::string_view key, absl::string_view value,
                                 HeaderLineDescription* d);
 
-  // Removes all header lines with the given key starting at start.
+  // Removes all header lines with the given key starting at index `start`.
   void RemoveAllOfHeaderStartingAt(absl::string_view key,
-                                   HeaderLines::iterator start);
+                                   HeaderLines::size_type start);
 
-  HeaderLines::const_iterator GetConstHeaderLinesIterator(
+  // Returns the index of the first non-skipped header line matching `key` at
+  // or after `start`, or `header_lines_.size()` if not found.
+  HeaderLines::size_type GetHeaderLineIndex(
+      absl::string_view key, HeaderLines::size_type start = 0) const;
+
+  // Returns the index of the last non-skipped header line matching `key`, or
+  // `header_lines_.size()` if not found.
+  HeaderLines::size_type GetHeaderLineIndexForLastMultivaluedHeader(
       absl::string_view key) const;
-
-  HeaderLines::iterator GetHeaderLinesIterator(absl::string_view key,
-                                               HeaderLines::iterator start);
-
-  HeaderLines::iterator GetHeaderLinesIteratorForLastMultivaluedHeader(
-      absl::string_view key);
 
   template <typename IteratorType>
   const IteratorType HeaderLinesBeginHelper() const;
