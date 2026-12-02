@@ -287,6 +287,9 @@ void BbrSender::ApplyConnectionOptions(
   if (ContainsQuicTag(connection_options, kBBRB)) {
     sampler_.SetLimitMaxAckHeightTrackerBySendRate(true);
   }
+  if (ContainsQuicTag(connection_options, kBTSC)) {
+    sampler_.SetClampBandwidthWithReceiveTimestamps(true);
+  }
 }
 
 void BbrSender::AdjustNetworkParameters(const NetworkParams& params) {

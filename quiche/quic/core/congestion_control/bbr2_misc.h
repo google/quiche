@@ -460,6 +460,10 @@ class QUICHE_EXPORT Bbr2NetworkModel {
     bandwidth_sampler_.SetLimitMaxAckHeightTrackerBySendRate(value);
   }
 
+  void SetClampBandwidthWithReceiveTimestamps(bool value) {
+    bandwidth_sampler_.SetClampBandwidthWithReceiveTimestamps(value);
+  }
+
   void SetMaxAckHeightTrackerWindowLength(QuicRoundTripCount value) {
     bandwidth_sampler_.SetMaxAckHeightTrackerWindowLength(value);
   }

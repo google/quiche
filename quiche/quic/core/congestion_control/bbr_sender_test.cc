@@ -18,6 +18,7 @@
 #include "quiche/quic/core/quic_connection_stats.h"
 #include "quiche/quic/core/quic_constants.h"
 #include "quiche/quic/core/quic_packet_number.h"
+#include "quiche/quic/core/quic_receive_time.h"
 #include "quiche/quic/core/quic_tag.h"
 #include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/core/quic_types.h"
@@ -1369,6 +1370,60 @@ TEST_F(BbrSenderTest, EnableOvershootingDetection) {
 
   // Verify overshooting is detected.
   EXPECT_TRUE(stats.overshooting_detected_with_network_parameters_adjusted);
+}
+
+namespace {
+
+// Drives `sender` through a warm-up at 20ms/packet (to establish an initial
+// receive timestamp) followed by 10ms/packet sends and acks while peer receive
+// timestamps continue advancing at 20ms/packet.
+void SendPacketsWithSlowerReceiveTimestamps(SendAlgorithmInterface* sender,
+                                            QuicTime start_time) {
+  constexpr QuicByteCount kPacketSize = 1280;
+  constexpr QuicTimeDelta kSlowInterval = QuicTimeDelta::FromMilliseconds(20);
+  constexpr QuicTimeDelta kFastInterval = QuicTimeDelta::FromMilliseconds(10);
+
+  QuicTime now = start_time;
+  QuicTimeDelta peer_time = QuicTimeDelta::FromSeconds(10);
+  QuicByteCount bytes_in_flight = 0;
+
+  sender->OnPacketSent(now, bytes_in_flight, QuicPacketNumber(1), kPacketSize,
+                       HAS_RETRANSMITTABLE_DATA);
+  bytes_in_flight += kPacketSize;
+
+  for (uint64_t i = 2; i <= 10; ++i) {
+    const QuicTimeDelta local_step = i <= 3 ? kSlowInterval : kFastInterval;
+    now = now + local_step;
+    peer_time = peer_time + kSlowInterval;
+    sender->OnPacketSent(now, bytes_in_flight, QuicPacketNumber(i), kPacketSize,
+                         HAS_RETRANSMITTABLE_DATA);
+    bytes_in_flight += kPacketSize;
+
+    AckedPacketVector acked_packets;
+    acked_packets.emplace_back(QuicPacketNumber(i - 1), kPacketSize,
+                               QuicReceiveTime::FromPeerTime(peer_time));
+    sender->OnCongestionEvent(/*rtt_updated=*/true, bytes_in_flight, now,
+                              acked_packets, /*lost_packets=*/{},
+                              /*num_ect=*/0, /*num_ce=*/0);
+    bytes_in_flight -= kPacketSize;
+  }
+}
+
+}  // namespace
+
+TEST_F(BbrSenderTest, ReceiveTimestampsClampingDisabledByDefault) {
+  SendPacketsWithSlowerReceiveTimestamps(
+      sender_, clock_->Now() + QuicTime::Delta::FromSeconds(1));
+  EXPECT_EQ(sender_->BandwidthEstimate(),
+            QuicBandwidth::FromBytesPerSecond(1280 * 100));
+}
+
+TEST_F(BbrSenderTest, ReceiveTimestampsClampingEnabledWithBTSC) {
+  SetConnectionOption(kBTSC);
+  SendPacketsWithSlowerReceiveTimestamps(
+      sender_, clock_->Now() + QuicTime::Delta::FromSeconds(1));
+  EXPECT_EQ(sender_->BandwidthEstimate(),
+            QuicBandwidth::FromBytesPerSecond(1280 * 50));
 }
 
 }  // namespace test

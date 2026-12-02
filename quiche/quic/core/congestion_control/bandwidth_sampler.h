@@ -389,6 +389,10 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
     limit_max_ack_height_tracker_by_send_rate_ = value;
   }
 
+  void SetClampBandwidthWithReceiveTimestamps(bool value) {
+    clamp_bandwidth_with_receive_timestamps_ = value;
+  }
+
   void SetReduceExtraAckedOnBandwidthIncrease(bool value) {
     max_ack_height_tracker_.SetReduceExtraAckedOnBandwidthIncrease(value);
   }
@@ -634,6 +638,9 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
 
   // True if connection option 'BBRB' is set.
   bool limit_max_ack_height_tracker_by_send_rate_ = false;
+
+  // True if connection option 'BTSC' is set.
+  bool clamp_bandwidth_with_receive_timestamps_ = false;
 
   const bool remove_obsolete_packets_on_send_ =
       GetQuicReloadableFlag(quic_sampler_remove_obsolete_packets);

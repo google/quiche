@@ -490,18 +490,21 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
   BandwidthSample sample;
   sample.bandwidth = std::min(send_rate, ack_rate);
 
-  // If QUIC receive timestamps are available, use them to clamp the returned
-  // bandwidth sample.  Those generally should not be trusted for increasing
-  // the bandwidth estimate to avoid "speculative ACK"-style attacks, but they
-  // do work as a reasonable signal to compute an upper bound.
-  const std::optional<QuicReceiveTime> recv_time1 =
-      acked_packet.receive_timestamp;
-  const std::optional<QuicReceiveTime> recv_time0 = a0.receive_time;
-  if (recv_time0.has_value() && recv_time1.has_value() &&
-      *recv_time0 < *recv_time1) {
-    const QuicBandwidth recv_rate = QuicBandwidth::FromBytesAndTimeDelta(
-        total_bytes_acked_ - a0.total_bytes_acked, *recv_time1 - *recv_time0);
-    sample.bandwidth = std::min(sample.bandwidth, recv_rate);
+  // If QUIC receive timestamps are available and clamping is enabled, use them
+  // to clamp the returned bandwidth sample.  Those generally should not be
+  // trusted for increasing the bandwidth estimate to avoid "speculative
+  // ACK"-style attacks, but they do work as a reasonable signal to compute an
+  // upper bound.
+  if (clamp_bandwidth_with_receive_timestamps_) {
+    const std::optional<QuicReceiveTime> recv_time1 =
+        acked_packet.receive_timestamp;
+    const std::optional<QuicReceiveTime> recv_time0 = a0.receive_time;
+    if (recv_time0.has_value() && recv_time1.has_value() &&
+        *recv_time0 < *recv_time1) {
+      const QuicBandwidth recv_rate = QuicBandwidth::FromBytesAndTimeDelta(
+          total_bytes_acked_ - a0.total_bytes_acked, *recv_time1 - *recv_time0);
+      sample.bandwidth = std::min(sample.bandwidth, recv_rate);
+    }
   }
 
   if (GetQuicReloadableFlag(quic_bandwidth_sampler_guard_rtt_subtraction)) {

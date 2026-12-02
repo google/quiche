@@ -926,6 +926,7 @@ TEST_F(MaxAckHeightTrackerTest, StartNewEpochAfterAFullRound) {
 }
 
 TEST_P(BandwidthSamplerTest, ReceiveTimestamps) {
+  sampler_.SetClampBandwidthWithReceiveTimestamps(true);
   constexpr QuicTimeDelta kTimeBetweenPackets =
       QuicTimeDelta::FromMilliseconds(10);
   constexpr QuicBandwidth kExpectedBandwidth =
@@ -960,6 +961,27 @@ TEST_P(BandwidthSamplerTest, ReceiveTimestamps) {
       // i=21 is the transitional packet, and thus has to be skipped.
       EXPECT_EQ(0.5 * kExpectedBandwidth, current_sample);
     }
+  }
+}
+
+TEST_P(BandwidthSamplerTest, ReceiveTimestampsDisabledByDefault) {
+  constexpr QuicTimeDelta kTimeBetweenPackets =
+      QuicTimeDelta::FromMilliseconds(10);
+  constexpr QuicBandwidth kExpectedBandwidth =
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100);
+  QuicTimeDelta current_peer_clock = 12345 * kTimeBetweenPackets;
+
+  SendPacket(1);
+
+  // Even when the peer clock runs 2x slower than the local clock, bandwidth
+  // samples are not clamped unless receive-timestamp clamping is enabled.
+  for (int i = 2; i <= 20; ++i) {
+    SendPacket(i);
+    clock_.AdvanceTime(kTimeBetweenPackets);
+    current_peer_clock = current_peer_clock + 2 * kTimeBetweenPackets;
+    QuicBandwidth current_sample =
+        AckPacket(i - 1, QuicReceiveTime::FromPeerTime(current_peer_clock));
+    EXPECT_EQ(kExpectedBandwidth, current_sample);
   }
 }
 
