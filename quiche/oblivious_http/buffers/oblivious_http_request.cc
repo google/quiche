@@ -261,7 +261,6 @@ absl::StatusOr<std::string> ObliviousHttpRequest::DecryptChunk(
     Context& context, absl::string_view encrypted_chunk, bool is_final_chunk) {
   uint8_t* ad = nullptr;
   size_t ad_len = 0;
-  std::string final_ad_bytes;
   if (is_final_chunk) {
     ad = const_cast<uint8_t*>(kFinalAdBytes);
     ad_len = sizeof(kFinalAdBytes);

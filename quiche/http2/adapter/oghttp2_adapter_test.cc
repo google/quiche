@@ -4341,7 +4341,6 @@ TEST(OgHttp2AdapterTest, WindowUpdateZeroDelta) {
   options.perspective = Perspective::kServer;
   auto adapter = OgHttp2Adapter::Create(visitor, options);
 
-  const std::string data_chunk(kDefaultFramePayloadSizeLimit, 'a');
   const std::string request =
       TestFrameSequence()
           .ClientPreface()
@@ -4402,7 +4401,6 @@ TEST(OgHttp2AdapterTest, WindowUpdateCausesWindowOverflow) {
   options.perspective = Perspective::kServer;
   auto adapter = OgHttp2Adapter::Create(visitor, options);
 
-  const std::string data_chunk(kDefaultFramePayloadSizeLimit, 'a');
   const std::string request =
       TestFrameSequence()
           .ClientPreface()

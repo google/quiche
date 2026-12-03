@@ -9315,7 +9315,7 @@ TEST_P(EndToEndTest, RejectTransferEncodingResponse) {
   memory_cache_backend_.AddResponse(server_hostname_, "/eep",
                                     std::move(headers), "", trailers.Clone());
 
-  std::string received_response = client_->SendSynchronousRequest("/eep");
+  [[maybe_unused]] std::string received_response = client_->SendSynchronousRequest("/eep");
   EXPECT_THAT(client_->stream_error(),
               IsStreamError(QUIC_BAD_APPLICATION_PAYLOAD));
 }

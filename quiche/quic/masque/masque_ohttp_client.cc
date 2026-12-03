@@ -856,7 +856,7 @@ absl::Status MasqueOhttpClient::SendDirectRequest(
         absl::StrCat("Failed to parse URL ", per_request_config.url()));
   }
   Message request;
-  std::string post_data = per_request_config.post_data();
+  [[maybe_unused]] std::string post_data = per_request_config.post_data();
   request.headers[":method"] = per_request_config.method();
   request.headers[":scheme"] = url.scheme();
   request.headers[":authority"] = url.HostPort();

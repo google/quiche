@@ -1982,10 +1982,6 @@ TEST_F(HTTPBalsaFrameTest,
   std::string chunks =
       "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\r\n"  // should overflow
       "0\r\n";
-  std::string trailer =
-      "crass: monkeys\r\n"
-      "funky: monkeys\r\n"
-      "\n";
 
   ASSERT_EQ(headers.size(),
             balsa_frame_.ProcessInput(headers.data(), headers.size()));
@@ -2035,10 +2031,6 @@ TEST_F(HTTPBalsaFrameTest, NonAsciiCharacterInChunkLength) {
   std::string chunks =
       "555\xAB\r\n"  // Character overflowing 7 bits, see b/20238315
       "0\r\n";
-  std::string trailer =
-      "crass: monkeys\r\n"
-      "funky: monkeys\r\n"
-      "\n";
 
   FakeHeaders fake_headers;
   fake_headers.AddKeyValue("Connection", "close");
@@ -2074,10 +2066,6 @@ TEST_F(HTTPBalsaFrameTest, VisitorCalledAsExpectedWhenChunkingOverflowOccurs) {
   std::string chunks =
       "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\r\n"  // should overflow
       "0\r\n";
-  std::string trailer =
-      "crass: monkeys\r\n"
-      "funky: monkeys\r\n"
-      "\n";
 
   const char* chunk_read_before_overflow = "FFFFFFFFFFFFFFFFF";
 
@@ -2116,10 +2104,6 @@ TEST_F(HTTPBalsaFrameTest,
   std::string chunks =
       "12z123 \r\n"  // invalid chunk length
       "0\r\n";
-  std::string trailer =
-      "crass: monkeys\r\n"
-      "funky: monkeys\r\n"
-      "\n";
 
   FakeHeaders fake_headers;
   fake_headers.AddKeyValue("Connection", "close");

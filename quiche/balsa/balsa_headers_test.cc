@@ -162,7 +162,6 @@ TEST_F(BalsaBufferTest, CopyFrom) {
   Write(data2, nullptr);
   std::string data3 = "6789";
   Write(data3, nullptr);
-  std::string data4 = "123456789012345";
   Write(data3, nullptr);
 
   ptr->CopyFrom(*buffer_);
@@ -188,7 +187,6 @@ TEST_F(BalsaBufferTest, ClearWorks) {
   Write(data2, nullptr);
   std::string data3 = "6789";
   Write(data3, nullptr);
-  std::string data4 = "123456789012345";
   Write(data3, nullptr);
 
   buffer_->Clear();
@@ -208,7 +206,6 @@ TEST_F(BalsaBufferTest, ClearWorksWhenLargerThanBlocksize) {
   Write(data2, nullptr);
   std::string data3 = "6789";
   Write(data3, nullptr);
-  std::string data4 = "123456789012345";
   Write(data3, nullptr);
 
   buffer_->Clear();
@@ -2829,8 +2826,6 @@ TEST(BalsaHeaders, TestSetResponseReasonPhrase) {
     {
       int first = iteration / std::size(response_reason_phrases);
       const char* response_reason_phrase_first = response_reason_phrases[first];
-      std::string expected_new_firstline =
-          absl::StrFormat("HTTP/1.0 200 %s", response_reason_phrase_first);
       SCOPED_TRACE(absl::StrFormat("Then set response_reason_phrase(\"%s\")",
                                    response_reason_phrase_first));
 
@@ -2852,8 +2847,6 @@ TEST(BalsaHeaders, TestSetResponseReasonPhrase) {
       int second = iteration % std::size(response_reason_phrases);
       const char* response_reason_phrase_second =
           response_reason_phrases[second];
-      std::string expected_new_firstline =
-          absl::StrFormat("HTTP/1.0 200 %s", response_reason_phrase_second);
       SCOPED_TRACE(absl::StrFormat("Then set response_reason_phrase(\"%s\")",
                                    response_reason_phrase_second));
 

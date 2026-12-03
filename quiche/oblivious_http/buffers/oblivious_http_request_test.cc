@@ -237,7 +237,6 @@ TEST(ObliviousHttpRequest, DecryptChunkHandleError) {
 
   // Encrypted chunks from
   // https://www.ietf.org/archive/id/draft-ietf-ohai-chunked-ohttp-05.html#appendix-A
-  std::string decrypted_payload = "";
   // Last byte altered to make the chunk invalid.
   std::string encrypted_chunk =
       "2ad24942d4d692563012f2980c8fef437a336b9b2fc938ef77a5834e";

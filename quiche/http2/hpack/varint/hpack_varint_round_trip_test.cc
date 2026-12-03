@@ -287,7 +287,7 @@ TEST_F(HpackVarintRoundTripTest, Encode) {
 
     for (uint64_t value : values) {
       EncodeNoRandom(value, prefix_length);
-      std::string dump = quiche::QuicheTextUtils::HexDump(buffer_);
+      [[maybe_unused]] std::string dump = quiche::QuicheTextUtils::HexDump(buffer_);
       QUICHE_LOG(INFO) << absl::StrFormat("%10llu %0#18x ", value, value)
                        << quiche::QuicheTextUtils::HexDump(buffer_).substr(7);
     }

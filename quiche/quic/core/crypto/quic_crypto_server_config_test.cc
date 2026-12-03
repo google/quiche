@@ -76,7 +76,7 @@ TEST_F(QuicCryptoServerConfigTest, CompressCerts) {
   quiche::QuicheReferenceCountedPointer<ProofSource::Chain> chain(
       new ProofSource::Chain(certs));
 
-  std::string compressed = QuicCryptoServerConfigPeer::CompressChain(
+  [[maybe_unused]] std::string compressed = QuicCryptoServerConfigPeer::CompressChain(
       &compressed_certs_cache, chain, "");
 
   EXPECT_EQ(compressed_certs_cache.Size(), 1u);
@@ -126,7 +126,7 @@ TEST_F(QuicCryptoServerConfigTest, CompressDifferentCerts) {
       new ProofSource::Chain(certs));
   std::string cached_certs = "";
 
-  std::string compressed = QuicCryptoServerConfigPeer::CompressChain(
+  [[maybe_unused]] std::string compressed = QuicCryptoServerConfigPeer::CompressChain(
       &compressed_certs_cache, chain, cached_certs);
   EXPECT_EQ(compressed_certs_cache.Size(), 1u);
 
@@ -134,7 +134,7 @@ TEST_F(QuicCryptoServerConfigTest, CompressDifferentCerts) {
   quiche::QuicheReferenceCountedPointer<ProofSource::Chain> chain2(
       new ProofSource::Chain(certs));
 
-  std::string compressed2 = QuicCryptoServerConfigPeer::CompressChain(
+  [[maybe_unused]] std::string compressed2 = QuicCryptoServerConfigPeer::CompressChain(
       &compressed_certs_cache, chain2, cached_certs);
   EXPECT_EQ(compressed_certs_cache.Size(), 2u);
 }
