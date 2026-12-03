@@ -4027,6 +4027,186 @@ TEST_P(QuicSessionTestServer, NoPrioritizeHandshakeFramesWithoutPhsr) {
   EXPECT_FALSE(session_.prioritize_handshake_frames());
 }
 
+TEST_P(QuicSessionTestServer,
+       OnCanWriteFlushesPendingHandshakeAcksAfterCryptoAndBeforeControl) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_send_acks_after_on_can_write2, true);
+  QuicConfigPeer::SetReceivedConnectionOptions(session_.config(), {kSAOW});
+  connection_->SetFromConfig(*session_.config());
+  ASSERT_TRUE(connection_->send_acks_after_on_can_write());
+
+  connection_->SetEncrypter(
+      ENCRYPTION_INITIAL,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_INITIAL));
+  connection_->SetEncrypter(
+      ENCRYPTION_HANDSHAKE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+  connection_->SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  session_.GetMutableCryptoStream()->EstablishZeroRttEncryption();
+  connection_->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  QuicConnectionPeer::SetAddressValidated(connection_);
+
+  // Schedule due INITIAL and HANDSHAKE ACKs.
+  const QuicTime now = connection_->clock()->ApproximateNow();
+  QuicPacketHeader initial_header;
+  initial_header.packet_number = QuicPacketNumber(1);
+  connection_->received_packet_manager().RecordPacketReceived(
+      ENCRYPTION_INITIAL, initial_header, now, ECN_NOT_ECT, QuicTime::Zero());
+  connection_->received_packet_manager().MaybeUpdateAckTimeout(
+      /*should_last_packet_instigate_acks=*/true, ENCRYPTION_INITIAL,
+      QuicPacketNumber(1), now, now,
+      connection_->sent_packet_manager().GetRttStats());
+
+  QuicPacketHeader handshake_header;
+  handshake_header.packet_number = QuicPacketNumber(1);
+  connection_->received_packet_manager().RecordPacketReceived(
+      ENCRYPTION_HANDSHAKE, handshake_header, now, ECN_NOT_ECT,
+      QuicTime::Zero());
+  connection_->received_packet_manager().MaybeUpdateAckTimeout(
+      /*should_last_packet_instigate_acks=*/true, ENCRYPTION_HANDSHAKE,
+      QuicPacketNumber(1), now, now,
+      connection_->sent_packet_manager().GetRttStats());
+  QuicConnectionPeer::GetAckAlarm(connection_)
+      .Update(connection_->received_packet_manager().GetEarliestAckTimeout(),
+              kAlarmGranularity);
+  connection_->AdvanceTime(
+      QuicTime::Delta::FromMilliseconds(GetDefaultDelayedAckTimeMs()));
+  ASSERT_TRUE(connection_->HasPendingAcks());
+
+  // Buffer a CRYPTO frame, a control frame, and a write-blocked stream.
+  TestCryptoStream* crypto_stream = session_.GetMutableCryptoStream();
+  std::string crypto_data(1350, 'a');
+  EXPECT_CALL(*connection_, SendCryptoData(ENCRYPTION_HANDSHAKE, 1350, 0))
+      .WillOnce(Return(1000));
+  crypto_stream->WriteCryptoData(ENCRYPTION_HANDSHAKE, crypto_data);
+  ASSERT_TRUE(crypto_stream->HasBufferedCryptoFrames());
+
+  TestStream* stream = session_.CreateOutgoingBidirectionalStream();
+  EXPECT_CALL(*connection_, SendControlFrame(_)).WillOnce(Return(false));
+  session_.SendWindowUpdate(stream->id(), 100);
+  ASSERT_TRUE(session_.control_frame_manager().WillingToWrite());
+  session_.MarkConnectionLevelWriteBlocked(stream->id());
+
+  MockPacketWriter* writer = static_cast<MockPacketWriter*>(
+      QuicConnectionPeer::GetWriter(connection_));
+  {
+    InSequence s;
+    EXPECT_CALL(*connection_, SendCryptoData(ENCRYPTION_HANDSHAKE, 350, 1000))
+        .WillOnce([this]() {
+          // Due INITIAL/HANDSHAKE ACKs are not flushed until after
+          // WriteBufferedCryptoFrames() completes.
+          EXPECT_TRUE(connection_->HasPendingAcks());
+          return 350;
+        });
+    EXPECT_CALL(*connection_, SendControlFrame(_))
+        .WillOnce([this](const QuicFrame& frame) {
+          // Due INITIAL/HANDSHAKE ACKs are flushed into the coalesced packet
+          // before control_frame_manager_.OnCanWrite().
+          EXPECT_FALSE(connection_->HasPendingAcks());
+          EXPECT_TRUE(QuicConnectionPeer::GetCoalescedPacket(connection_)
+                          .ContainsPacketOfEncryptionLevel(ENCRYPTION_INITIAL));
+          EXPECT_TRUE(
+              QuicConnectionPeer::GetCoalescedPacket(connection_)
+                  .ContainsPacketOfEncryptionLevel(ENCRYPTION_HANDSHAKE));
+          return ClearControlFrame(frame);
+        });
+    EXPECT_CALL(*stream, OnCanWrite()).WillOnce([this]() {
+      EXPECT_FALSE(connection_->HasPendingAcks());
+    });
+    EXPECT_CALL(*writer, WritePacket(_, _, _, _, _, _))
+        .WillOnce(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  }
+
+  {
+    // Hold an outer ScopedPacketFlusher (as QuicConnection::OnCanWrite() does)
+    // so RetransmitLostData()'s inner flusher does not flush ACKs early.
+    QuicConnection::ScopedPacketFlusher flusher(connection_);
+    session_.OnCanWrite();
+  }
+  EXPECT_FALSE(crypto_stream->HasBufferedCryptoFrames());
+  EXPECT_FALSE(session_.control_frame_manager().WillingToWrite());
+  EXPECT_FALSE(connection_->HasPendingAcks());
+}
+
+TEST_P(QuicSessionTestServer,
+       OnCanWriteStopsWhenMaybeSendPendingHandshakeAcksClosesConnection) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_send_acks_after_on_can_write2, true);
+  QuicConfigPeer::SetReceivedConnectionOptions(session_.config(), {kSAOW});
+  connection_->SetFromConfig(*session_.config());
+  ASSERT_TRUE(connection_->send_acks_after_on_can_write());
+
+  connection_->SetEncrypter(
+      ENCRYPTION_HANDSHAKE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+  connection_->SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  session_.GetMutableCryptoStream()->EstablishZeroRttEncryption();
+  connection_->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  QuicConnectionPeer::SetAddressValidated(connection_);
+
+  // Buffer a control frame and mark a stream write-blocked. Neither should run
+  // if MaybeSendPendingHandshakeAcks() closes the connection.
+  TestStream* stream = session_.CreateOutgoingBidirectionalStream();
+  EXPECT_CALL(*connection_, SendControlFrame(_)).WillOnce(Return(false));
+  session_.SendWindowUpdate(stream->id(), 100);
+  ASSERT_TRUE(session_.control_frame_manager().WillingToWrite());
+  session_.MarkConnectionLevelWriteBlocked(stream->id());
+
+  MockPacketWriter* writer = static_cast<MockPacketWriter*>(
+      QuicConnectionPeer::GetWriter(connection_));
+  {
+    // Hold an outer ScopedPacketFlusher (as QuicConnection::OnCanWrite() does)
+    // and pre-populate the coalesced packet with an ENCRYPTION_HANDSHAKE
+    // packet so flushing a second ENCRYPTION_HANDSHAKE packet (the ACK)
+    // triggers FlushCoalescedPacket() -> writer_->WritePacket().
+    QuicConnection::ScopedPacketFlusher flusher(connection_);
+    EXPECT_CALL(*connection_, SendCryptoData(ENCRYPTION_HANDSHAKE, 9, 0))
+        .WillOnce(Invoke(connection_,
+                         &MockQuicConnection::QuicConnection_SendCryptoData));
+    session_.GetMutableCryptoStream()->WriteCryptoData(ENCRYPTION_HANDSHAKE,
+                                                       "handshake");
+    ASSERT_TRUE(QuicConnectionPeer::GetCoalescedPacket(connection_)
+                    .ContainsPacketOfEncryptionLevel(ENCRYPTION_HANDSHAKE));
+
+    const QuicTime now = connection_->clock()->ApproximateNow();
+    QuicPacketHeader handshake_header;
+    handshake_header.packet_number = QuicPacketNumber(1);
+    connection_->received_packet_manager().RecordPacketReceived(
+        ENCRYPTION_HANDSHAKE, handshake_header, now, ECN_NOT_ECT,
+        QuicTime::Zero());
+    connection_->received_packet_manager().MaybeUpdateAckTimeout(
+        /*should_last_packet_instigate_acks=*/true, ENCRYPTION_HANDSHAKE,
+        QuicPacketNumber(1), now, now,
+        connection_->sent_packet_manager().GetRttStats());
+    QuicConnectionPeer::GetAckAlarm(connection_)
+        .Update(connection_->received_packet_manager().GetEarliestAckTimeout(),
+                kAlarmGranularity);
+    connection_->AdvanceTime(kAlarmGranularity);
+    ASSERT_TRUE(connection_->HasPendingAcks());
+
+    EXPECT_CALL(*writer, WritePacket(_, _, _, _, _, _))
+        .WillOnce(Return(WriteResult(WRITE_STATUS_ERROR, 1)));
+    EXPECT_CALL(*connection_, CloseConnection(QUIC_PACKET_WRITE_ERROR, _, _))
+        .WillOnce(
+            Invoke(connection_, &MockQuicConnection::ReallyCloseConnection));
+    EXPECT_CALL(session_visitor_, OnConnectionClosed(_, _, _, _));
+    EXPECT_CALL(*connection_, SendControlFrame(_)).Times(0);
+    EXPECT_CALL(*stream, OnCanWrite()).Times(0);
+
+    session_.OnCanWrite();
+  }
+  EXPECT_FALSE(connection_->connected());
+  EXPECT_TRUE(session_.control_frame_manager().WillingToWrite());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

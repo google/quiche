@@ -877,6 +877,12 @@ void QuicSession::OnCanWrite() {
       // write blocked or closed.
       return;
     }
+    if (connection_->send_acks_after_on_can_write()) {
+      connection_->MaybeSendPendingHandshakeAcks();
+      if (!connection_->connected()) {
+        return;
+      }
+    }
   }
   if (control_frame_manager_.WillingToWrite()) {
     control_frame_manager_.OnCanWrite();

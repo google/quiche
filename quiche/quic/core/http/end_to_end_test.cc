@@ -10029,7 +10029,7 @@ TEST_P(EndToEndTest,
 }
 
 TEST_P(EndToEndTest, SendAcksAfterOnCanWrite) {
-  SetQuicReloadableFlag(quic_send_acks_after_on_can_write, true);
+  SetQuicReloadableFlag(quic_send_acks_after_on_can_write2, true);
   client_extra_copts_.push_back(kSAOW);
   SetPacketLossPercentage(30);
   ASSERT_TRUE(Initialize());

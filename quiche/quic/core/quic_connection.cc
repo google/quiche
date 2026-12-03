@@ -8,6 +8,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -613,7 +614,7 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
   if (config.HasClientSentConnectionOption(kDFER, perspective_)) {
     defer_send_in_response_to_packets_ = false;
   }
-  if (GetQuicReloadableFlag(quic_send_acks_after_on_can_write) &&
+  if (GetQuicReloadableFlag(quic_send_acks_after_on_can_write2) &&
       version().IsIetfQuic() &&
       config.HasClientSentConnectionOption(kSAOW, perspective_)) {
     send_acks_after_on_can_write_ = true;
@@ -3059,7 +3060,7 @@ void QuicConnection::OnCanWrite() {
 
   WriteQueuedPackets();
   if (send_acks_after_on_can_write_) {
-    QUIC_RELOADABLE_FLAG_COUNT(quic_send_acks_after_on_can_write);
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_send_acks_after_on_can_write2, 1, 2);
     // Sending queued packets may have caused the socket to become write
     // blocked, or the congestion manager to prohibit sending.
     const bool can_write_retransmittable = CanWrite(HAS_RETRANSMITTABLE_DATA);
@@ -6358,6 +6359,82 @@ void QuicConnection::SendAllPendingAcks() {
   }
 
   visitor_->OnAckNeedsRetransmittableFrame();
+}
+
+bool QuicConnection::ShouldClientSuppressInitialAck() const {
+  // Only clients discard INITIAL keys upon sending a HANDSHAKE packet
+  // (RFC 9001 Section 4.9.1); servers discard INITIAL keys upon receiving one.
+  if (perspective_ != Perspective::IS_CLIENT) {
+    return false;
+  }
+  // If a HANDSHAKE packet has already been sent, or is currently buffered in
+  // packet_creator_ and will be flushed before ~ScopedPacketFlusher() calls
+  // OnHandshakePacketSent(), suppress the INITIAL ACK to avoid sending a
+  // 1200-byte padded INITIAL packet right before dropping INITIAL keys.
+  return handshake_packet_sent_ ||
+         (packet_creator_.HasPendingFrames() &&
+          packet_creator_.encryption_level() == ENCRYPTION_HANDSHAKE);
+}
+
+void QuicConnection::MaybeSendPendingHandshakeAcks() {
+  if (!connected_ || !send_acks_after_on_can_write_ || IsHandshakeConfirmed() ||
+      defer_ack_only_packets_) {
+    return;
+  }
+  QUIC_CODE_COUNT_N(quic_saow_handshake_acks, 1, 4);
+  const QuicTime now = clock_->ApproximateNow();
+  auto should_send_ack = [&](PacketNumberSpace space) {
+    const QuicTime ack_timeout =
+        uber_received_packet_manager_.GetAckTimeout(space);
+    return ack_timeout.IsInitialized() && ack_timeout <= now &&
+           framer_.HasAnEncrypterForSpace(space);
+  };
+  bool updated_ack_state = false;
+  // On clients, process HANDSHAKE_DATA before INITIAL_DATA so that an INITIAL
+  // ACK is only suppressed after a HANDSHAKE packet has actually been sent or
+  // queued (and not if flushing the HANDSHAKE ACK fails, e.g., when blocked).
+  const std::array<PacketNumberSpace, 2> spaces =
+      perspective_ == Perspective::IS_CLIENT
+          ? std::array<PacketNumberSpace, 2>{HANDSHAKE_DATA, INITIAL_DATA}
+          : std::array<PacketNumberSpace, 2>{INITIAL_DATA, HANDSHAKE_DATA};
+  for (PacketNumberSpace space : spaces) {
+    if (!connected_) {
+      break;
+    }
+    if (space == INITIAL_DATA &&
+        uber_received_packet_manager_.GetAckTimeout(INITIAL_DATA)
+            .IsInitialized() &&
+        ShouldClientSuppressInitialAck()) {
+      QUIC_CODE_COUNT_N(quic_saow_handshake_acks, 2, 4);
+      uber_received_packet_manager_.ResetAckStates(ENCRYPTION_INITIAL);
+      updated_ack_state = true;
+      continue;
+    }
+    if (!should_send_ack(space)) {
+      continue;
+    }
+    ScopedEncryptionLevelContext context(
+        this, QuicUtils::GetEncryptionLevelToSendAckofSpace(space));
+    QuicFrames frames = {
+        uber_received_packet_manager_.GetUpdatedAckFrame(space, now)};
+    if (!packet_creator_.FlushAckFrame(frames) || !connected_) {
+      break;
+    }
+    ResetAckStates();
+    if (space == INITIAL_DATA) {
+      QUIC_CODE_COUNT_N(quic_saow_handshake_acks, 3, 4);
+    } else {
+      QUIC_CODE_COUNT_N(quic_saow_handshake_acks, 4, 4);
+    }
+    updated_ack_state = true;
+  }
+  if (updated_ack_state) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_send_acks_after_on_can_write2, 2, 2);
+    if (connected_) {
+      ack_alarm().Update(uber_received_packet_manager_.GetEarliestAckTimeout(),
+                         kAlarmGranularity);
+    }
+  }
 }
 
 bool QuicConnection::ShouldBundleRetransmittableFrameWithAck() const {

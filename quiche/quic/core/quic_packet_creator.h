@@ -335,7 +335,7 @@ class QUICHE_EXPORT QuicPacketCreator {
 
   // Sets the encryption level that will be applied to new packets.
   void set_encryption_level(EncryptionLevel level);
-  EncryptionLevel encryption_level() { return packet_.encryption_level; }
+  EncryptionLevel encryption_level() const { return packet_.encryption_level; }
 
   // packet number of the last created packet, or 0 if no packets have been
   // created.

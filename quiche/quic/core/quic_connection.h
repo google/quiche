@@ -1553,6 +1553,16 @@ class QUICHE_EXPORT QuicConnection
     return packet_creator_.bundle_crypto_with_other_frames();
   }
 
+  bool send_acks_after_on_can_write() const {
+    return send_acks_after_on_can_write_;
+  }
+
+  // Sends any INITIAL or HANDSHAKE ACKs whose ACK timeout has expired so they
+  // can be coalesced ahead of control or application frames. No-op when
+  // ACK-only packets are deferred (ScopedAckDeferrer). Caller must hold an
+  // active ScopedPacketFlusher.
+  void MaybeSendPendingHandshakeAcks();
+
   void OnDiscardZeroRttDecryptionKeysAlarm() override;
   void OnIdleDetectorAlarm() override;
   void OnNetworkBlackholeDetectorAlarm() override;
@@ -2041,6 +2051,11 @@ class QUICHE_EXPORT QuicConnection
 
   // Returns true if the ACK frame should be bundled with ACK-eliciting frame.
   bool ShouldBundleRetransmittableFrameWithAck() const;
+
+  // Returns true if a client INITIAL ACK should be suppressed because a
+  // HANDSHAKE packet has already been sent or is queued in packet_creator_
+  // (dropping INITIAL keys in ~ScopedPacketFlusher()).
+  bool ShouldClientSuppressInitialAck() const;
 
   // Called to update ACK timeout when an retransmittable frame has been parsed.
   void MaybeUpdateAckTimeout();
