@@ -1578,6 +1578,27 @@ class QuicConnectionTest : public QuicTestWithParam<TestParams> {
     }
   }
 
+  void EnableBundleCryptoWithOtherFrames(bool flag_enabled = true,
+                                         bool send_copt = true) {
+    SetQuicReloadableFlag(quic_bundle_crypto_with_other_frames, flag_enabled);
+    set_perspective(Perspective::IS_SERVER);
+    QuicConfig config;
+    if (send_copt) {
+      QuicConfigPeer::SetReceivedConnectionOptions(&config, {kBCWF});
+    }
+    EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+    EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+    EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+    connection_.SetFromConfig(config);
+    connection_.SetEncrypter(
+        ENCRYPTION_HANDSHAKE,
+        std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+    connection_.SetEncrypter(
+        ENCRYPTION_FORWARD_SECURE,
+        std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+    connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  }
+
   void TestClientRetryHandling(bool invalid_retry_tag,
                                bool missing_original_id_in_config,
                                bool wrong_original_id_in_config,
@@ -21869,6 +21890,59 @@ TEST_P(QuicConnectionTest,
   EXPECT_EQ(QuicPacketNumber(2), LargestAcked(writer_->ack_frames()[0]));
   EXPECT_TRUE(writer_->ack_frames()[0].packets.Contains(QuicPacketNumber(1)));
   EXPECT_EQ(1u, writer_->crypto_frames().size());
+}
+
+TEST_P(QuicConnectionTest, BundleCryptoWithOtherFramesDisabledWhenFlagFalse) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  EnableBundleCryptoWithOtherFrames(/*flag_enabled=*/false,
+                                    /*send_copt=*/true);
+  EXPECT_FALSE(connection_.bundle_crypto_with_other_frames());
+}
+
+TEST_P(QuicConnectionTest,
+       BundleCryptoWithOtherFramesDisabledWithoutConnectionOption) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  EnableBundleCryptoWithOtherFrames(/*flag_enabled=*/true,
+                                    /*send_copt=*/false);
+  EXPECT_FALSE(connection_.bundle_crypto_with_other_frames());
+}
+
+TEST_P(QuicConnectionTest,
+       SuppressesMidPacketWriteInCoalescedPacketAfterHandshakeKeysDropped) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  EnableBundleCryptoWithOtherFrames();
+  EXPECT_TRUE(connection_.bundle_crypto_with_other_frames());
+  writer_->set_perspective(Perspective::IS_SERVER);
+  QuicPacketCreatorPeer::SetSendVersionInPacket(creator_, false);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.RemoveEncrypter(ENCRYPTION_INITIAL);
+
+  EXPECT_CALL(visitor_, OnCryptoFrame(_))
+      .WillOnce([this](const QuicCryptoFrame&) {
+        EXPECT_FALSE(connection_.CanWrite(HAS_RETRANSMITTABLE_DATA));
+        // Simulate TlsServerHandshaker::FinishHandshake() discarding HANDSHAKE
+        // keys while processing the leading HANDSHAKE packet of a coalesced
+        // [HANDSHAKE, 1-RTT] UDP packet.
+        connection_.RemoveEncrypter(ENCRYPTION_HANDSHAKE);
+      });
+  EXPECT_CALL(visitor_, OnStreamFrame(_))
+      .WillOnce([this](const QuicStreamFrame&) {
+        EXPECT_FALSE(connection_.framer().HasEncrypterOfEncryptionLevel(
+            ENCRYPTION_HANDSHAKE));
+        EXPECT_FALSE(connection_.CanWrite(HAS_RETRANSMITTABLE_DATA));
+      });
+
+  QuicCryptoFrame handshake_crypto(ENCRYPTION_HANDSHAKE, 0, "ClientFinished");
+  ProcessCoalescedPacket(
+      {{1, QuicFrames{QuicFrame(&handshake_crypto)}, ENCRYPTION_HANDSHAKE},
+       {2, QuicFrames{QuicFrame(frame1_)}, ENCRYPTION_FORWARD_SECURE}});
+  EXPECT_TRUE(connection_.CanWrite(HAS_RETRANSMITTABLE_DATA));
 }
 
 }  // namespace

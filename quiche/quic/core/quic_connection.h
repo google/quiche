@@ -1549,6 +1549,10 @@ class QUICHE_EXPORT QuicConnection
     return enable_black_hole_avoidance_via_flow_label_;
   }
 
+  bool bundle_crypto_with_other_frames() const {
+    return packet_creator_.bundle_crypto_with_other_frames();
+  }
+
   void OnDiscardZeroRttDecryptionKeysAlarm() override;
   void OnIdleDetectorAlarm() override;
   void OnNetworkBlackholeDetectorAlarm() override;
@@ -2656,6 +2660,11 @@ class QUICHE_EXPORT QuicConnection
   bool defer_ack_only_packets_ : 1 = false;
   bool unify_peer_address_and_path_validation_ : 1 =
       GetQuicReloadableFlag(quic_unify_peer_address_and_path_validation);
+  // True while ProcessUdpPacket() is processing a UDP packet that began with a
+  // HANDSHAKE encrypter installed and bundle_crypto_with_other_frames() true,
+  // so CanWrite() keeps suppressing mid-packet writes across coalesced or
+  // replayed 1-RTT packets after HANDSHAKE keys are discarded.
+  bool had_handshake_keys_in_udp_packet_ : 1 = false;
 };
 
 }  // namespace quic

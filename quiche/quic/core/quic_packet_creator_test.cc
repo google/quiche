@@ -3188,6 +3188,136 @@ TEST_F(QuicPacketCreatorMultiplePacketsTest, ConsumeData_Handshake) {
 }
 
 TEST_F(QuicPacketCreatorMultiplePacketsTest,
+       ConsumeCryptoDataBundlesWithOtherFrames) {
+  if (!VersionIsIetfQuic(framer_.transport_version())) {
+    return;
+  }
+  creator_.set_bundle_crypto_with_other_frames(true);
+  creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+  delegate_.SetCanWriteAnything();
+
+  EXPECT_CALL(delegate_, OnSerializedPacket(_))
+      .Times(2)
+      .WillRepeatedly(
+          Invoke(this, &QuicPacketCreatorMultiplePacketsTest::SavePacket));
+
+  // Packet 0: CRYPTO frame followed by STREAM frame.
+  const std::string data = "new session ticket";
+  EXPECT_EQ(data.length(),
+            creator_.ConsumeCryptoData(ENCRYPTION_FORWARD_SECURE, data, 0));
+  EXPECT_TRUE(creator_.HasPendingFrames());
+  EXPECT_TRUE(creator_.HasPendingRetransmittableFrames());
+
+  QuicStreamId stream_id = QuicUtils::GetFirstBidirectionalStreamId(
+      framer_.transport_version(), Perspective::IS_CLIENT);
+  QuicConsumedData consumed = creator_.ConsumeData(stream_id, "foo", 0, NO_FIN);
+  EXPECT_EQ(3u, consumed.bytes_consumed);
+  creator_.FlushCurrentPacket();
+  ASSERT_EQ(1u, packets_.size());
+
+  // Packet 1: STREAM frame queued before CRYPTO frame.
+  consumed = creator_.ConsumeData(stream_id, "bar", 3, FIN);
+  EXPECT_EQ(3u, consumed.bytes_consumed);
+  EXPECT_TRUE(consumed.fin_consumed);
+  EXPECT_TRUE(creator_.HasPendingRetransmittableFrames());
+  EXPECT_EQ(data.length(), creator_.ConsumeCryptoData(ENCRYPTION_FORWARD_SECURE,
+                                                      data, data.length()));
+  creator_.Flush();
+
+  ASSERT_EQ(2u, packets_.size());
+  PacketContents contents;
+  contents.num_crypto_frames = 1;
+  contents.num_stream_frames = 1;
+  contents.num_padding_frames = 0;
+  for (size_t i = 0; i < 2; ++i) {
+    CheckPacketContains(contents, i);
+    EXPECT_LT(packets_[i].encrypted_length, kDefaultMaxPacketSize);
+  }
+}
+
+TEST_F(QuicPacketCreatorMultiplePacketsTest,
+       ConsumeCryptoDataFlushesWhenFirstCryptoFrameFillsPacket) {
+  if (!VersionIsIetfQuic(framer_.transport_version())) {
+    return;
+  }
+  creator_.set_bundle_crypto_with_other_frames(true);
+  creator_.SetEncrypter(
+      ENCRYPTION_HANDSHAKE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+  creator_.set_encryption_level(ENCRYPTION_HANDSHAKE);
+  delegate_.SetCanWriteAnything();
+
+  EXPECT_CALL(delegate_, OnSerializedPacket(_))
+      .Times(2)
+      .WillRepeatedly(
+          Invoke(this, &QuicPacketCreatorMultiplePacketsTest::SavePacket));
+
+  const size_t min_frame_size =
+      QuicFramer::GetMinCryptoFrameSize(1000, creator_.BytesFree());
+  const std::string first_data(creator_.BytesFree() - min_frame_size, 'a');
+  EXPECT_EQ(first_data.length(),
+            creator_.ConsumeCryptoData(ENCRYPTION_HANDSHAKE, first_data, 1000));
+  EXPECT_TRUE(creator_.HasPendingFrames());
+  EXPECT_EQ(0u, creator_.BytesFree());
+
+  const std::string second_data = "second crypto frame";
+  EXPECT_EQ(second_data.length(), creator_.ConsumeCryptoData(
+                                      ENCRYPTION_HANDSHAKE, second_data, 3000));
+  creator_.Flush();
+
+  ASSERT_EQ(2u, packets_.size());
+  EXPECT_LT(packets_[1].encrypted_length, kDefaultMaxPacketSize);
+}
+
+TEST_F(QuicPacketCreatorMultiplePacketsTest,
+       ConsumeCryptoDataDoesNotFlushFullPacketWhenNotBundling) {
+  if (!VersionIsIetfQuic(framer_.transport_version())) {
+    return;
+  }
+  // Verifies the flush-and-retry in GenerateRemainingCryptoFrames() is limited
+  // to bundling; without bundling, the legacy QUIC_BUG behavior is unchanged.
+  creator_.set_bundle_crypto_with_other_frames(false);
+  delegate_.SetCanWriteAnything();
+
+  const size_t min_frame_size =
+      QuicFramer::GetMinCryptoFrameSize(1000, creator_.BytesFree());
+  const std::string first_data(creator_.BytesFree() - min_frame_size, 'a');
+  EXPECT_EQ(first_data.length(),
+            creator_.ConsumeCryptoData(ENCRYPTION_INITIAL, first_data, 1000));
+  EXPECT_TRUE(creator_.HasPendingFrames());
+  EXPECT_EQ(0u, creator_.BytesFree());
+
+  EXPECT_QUIC_BUG(
+      EXPECT_EQ(0u, creator_.ConsumeCryptoData(ENCRYPTION_INITIAL,
+                                               "second crypto frame", 3000)),
+      "Failed to ConsumeCryptoData");
+}
+
+TEST_F(QuicPacketCreatorMultiplePacketsTest,
+       ConsumeCryptoDataFlushesMultiPacketInitialWhenBundling) {
+  if (!VersionIsIetfQuic(framer_.transport_version())) {
+    return;
+  }
+  creator_.set_bundle_crypto_with_other_frames(true);
+  delegate_.SetCanWriteAnything();
+
+  EXPECT_CALL(delegate_, OnSerializedPacket(_))
+      .Times(2)
+      .WillRepeatedly(
+          Invoke(this, &QuicPacketCreatorMultiplePacketsTest::SavePacket));
+
+  // INITIAL CRYPTO data spanning two packets is flushed immediately, even when
+  // bundling, so the last INITIAL packet is not left open.
+  const std::string data(1500, 'a');
+  EXPECT_EQ(data.length(),
+            creator_.ConsumeCryptoData(ENCRYPTION_INITIAL, data, 0));
+  EXPECT_FALSE(creator_.HasPendingFrames());
+  ASSERT_EQ(2u, packets_.size());
+  EXPECT_EQ(kDefaultMaxPacketSize, packets_[0].encrypted_length);
+  EXPECT_EQ(kDefaultMaxPacketSize, packets_[1].encrypted_length);
+}
+
+TEST_F(QuicPacketCreatorMultiplePacketsTest,
        ChaosProtection_Enabled_OnePacket) {
   TestChaosProtection(
       /*chaos_protection_enabled=*/true, /*crypto_data_length=*/1000,

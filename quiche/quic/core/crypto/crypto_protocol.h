@@ -532,6 +532,7 @@ DEFINE_STATIC_QUIC_TAG(SAOW);  // Send ACKs after OnCanWrite.
 DEFINE_STATIC_QUIC_TAG(CPLP);  // Coalesce PING with last packet.
 DEFINE_STATIC_QUIC_TAG(PHSR);  // Prioritize handshake over stream
                                // retransmissions.
+DEFINE_STATIC_QUIC_TAG(BCWF);  // Bundle CRYPTO with other frames.
 
 // Stats collection tags
 DEFINE_STATIC_QUIC_TAG(EPID);  // Endpoint identifier.

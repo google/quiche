@@ -635,6 +635,12 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
        config.HasClientSentConnectionOption(kDAOP, perspective_))) {
     allow_deferring_ack_only_packets_ = true;
   }
+  if (version().IsIetfQuic() &&
+      GetQuicReloadableFlag(quic_bundle_crypto_with_other_frames) &&
+      config.HasClientSentConnectionOption(kBCWF, perspective_)) {
+    QUIC_RELOADABLE_FLAG_COUNT(quic_bundle_crypto_with_other_frames);
+    packet_creator_.set_bundle_crypto_with_other_frames(true);
+  }
 
   if (config.HasClientRequestedIndependentOption(kINVC, perspective_)) {
     send_connection_close_for_invalid_version_ = true;
@@ -2986,6 +2992,12 @@ void QuicConnection::ProcessUdpPacket(
                 << last_received_packet_info_.destination_address;
 
   ScopedPacketFlusher flusher(this);
+  had_handshake_keys_in_udp_packet_ =
+      bundle_crypto_with_other_frames() &&
+      framer_.HasEncrypterOfEncryptionLevel(ENCRYPTION_HANDSHAKE);
+  absl::Cleanup reset_had_handshake_keys = [this] {
+    had_handshake_keys_in_udp_packet_ = false;
+  };
   if (!framer_.ProcessPacket(packet)) {
     // If we are unable to decrypt this packet, it might be
     // because the CHLO or SHLO packet was lost.
@@ -3546,10 +3558,15 @@ bool QuicConnection::CanWrite(HasRetransmittableData retransmittable) {
   }
 
   if (version().IsIetfQuic() &&
-      framer_.HasEncrypterOfEncryptionLevel(ENCRYPTION_INITIAL) &&
+      (framer_.HasEncrypterOfEncryptionLevel(ENCRYPTION_INITIAL) ||
+       (bundle_crypto_with_other_frames() &&
+        (had_handshake_keys_in_udp_packet_ ||
+         framer_.HasEncrypterOfEncryptionLevel(ENCRYPTION_HANDSHAKE)))) &&
       framer_.is_processing_packet()) {
-    // While we still have initial keys, suppress sending in mid of packet
-    // processing.
+    // While we still have (or started processing this UDP packet with) initial
+    // or handshake keys, suppress sending while packet processing so frames
+    // written while processing a coalesced [HANDSHAKE, 1-RTT] UDP packet do not
+    // precede buffered CRYPTO or HANDSHAKE_DONE frames.
     // TODO(fayang): always suppress sending while in the mid of packet
     // processing.
     QUIC_DVLOG(1) << ENDPOINT

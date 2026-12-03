@@ -534,6 +534,13 @@ class QUICHE_EXPORT QuicPacketCreator {
     }
   }
 
+  void set_bundle_crypto_with_other_frames(bool value) {
+    bundle_crypto_with_other_frames_ = value;
+  }
+  bool bundle_crypto_with_other_frames() const {
+    return bundle_crypto_with_other_frames_;
+  }
+
  private:
   friend class test::QuicPacketCreatorPeer;
 
@@ -760,6 +767,8 @@ class QUICHE_EXPORT QuicPacketCreator {
 
   // If true, the current packet should append 0xc813 to end of the datagram.
   bool append_scone_indicator_ = false;
+
+  bool bundle_crypto_with_other_frames_ = false;
 };
 
 }  // namespace quic

@@ -146,8 +146,11 @@ using spdy::SpdySerializedFrame;
 using spdy::SpdySettingsIR;
 using ::testing::_;
 using ::testing::Assign;
+using ::testing::Each;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::UnorderedElementsAreArray;
 
 #ifndef NDEBUG
@@ -10032,6 +10035,72 @@ TEST_P(EndToEndTest, SendAcksAfterOnCanWrite) {
   ASSERT_TRUE(Initialize());
   EXPECT_TRUE(client_->client()->WaitForHandshakeConfirmed());
   SendSynchronousFooRequestAndCheckResponse();
+}
+
+// Smoke test that 1-RTT and 0-RTT handshakes succeed with CRYPTO frame
+// bundling enabled.
+TEST_P(EndToEndTest, BundleCryptoWithOtherFrames) {
+  SetQuicReloadableFlag(quic_bundle_crypto_with_other_frames, true);
+  client_extra_copts_.push_back(kBCWF);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+  SendSynchronousFooRequestAndCheckResponse();
+  client_->Disconnect();
+
+  // Connect again using 0-RTT resumption.
+  client_->Connect();
+  SendSynchronousFooRequestAndCheckResponse();
+  EXPECT_TRUE(client_->client()->EarlyDataAccepted());
+  client_->Disconnect();
+}
+
+// Verifies that with BCWF, the server's post-handshake 1-RTT CRYPTO frame
+// (NewSessionTicket) is bundled into the same packet as HANDSHAKE_DONE.
+// Without BCWF, CRYPTO frames are always sent in their own packets.
+TEST_P(EndToEndTest, BundleCryptoWithOtherFramesBundlesHandshakeDone) {
+  if (!version_.IsIetfQuic()) {
+    ASSERT_TRUE(Initialize());
+    return;
+  }
+  SetQuicReloadableFlag(quic_bundle_crypto_with_other_frames, true);
+  client_extra_copts_.push_back(kBCWF);
+  int num_packets_received = 0;
+  std::vector<int> one_rtt_crypto_packets;
+  std::vector<int> handshake_done_packets;
+  NiceMock<MockQuicConnectionDebugVisitor> visitor;
+  ON_CALL(visitor, OnPacketHeader)
+      .WillByDefault(
+          [&](const QuicPacketHeader& /*header*/, QuicTime /*receive_time*/,
+              EncryptionLevel /*level*/) { ++num_packets_received; });
+  ON_CALL(visitor, OnCryptoFrame)
+      .WillByDefault([&](const QuicCryptoFrame& frame) {
+        if (frame.level == ENCRYPTION_FORWARD_SECURE) {
+          one_rtt_crypto_packets.push_back(num_packets_received);
+        }
+      });
+  ON_CALL(visitor, OnHandshakeDoneFrame)
+      .WillByDefault([&](const QuicHandshakeDoneFrame& /*frame*/) {
+        handshake_done_packets.push_back(num_packets_received);
+      });
+  connection_debug_visitor_ = &visitor;
+  ASSERT_TRUE(Initialize());
+  ASSERT_TRUE(client_->client()->WaitForHandshakeConfirmed());
+  SendSynchronousFooRequestAndCheckResponse();
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  EXPECT_NE(server_connection, nullptr);
+  if (server_connection != nullptr) {
+    EXPECT_TRUE(server_connection->bundle_crypto_with_other_frames());
+  }
+  server_thread_->Resume();
+  client_->Disconnect();
+
+  ASSERT_EQ(1u, handshake_done_packets.size());
+  EXPECT_THAT(one_rtt_crypto_packets, Not(IsEmpty()));
+  EXPECT_THAT(one_rtt_crypto_packets, Each(handshake_done_packets[0]));
 }
 
 }  // namespace
