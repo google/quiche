@@ -3488,6 +3488,219 @@ TEST_P(QuicSpdyStreamTest, ProcessWebTransportHeadersAsServer) {
   EXPECT_EQ(stream_->web_transport()->GetNegotiatedSubprotocol(), "moqt-01");
 }
 
+TEST_P(QuicSpdyStreamTest, ProcessWebTransportHeadersAsClientDraft17) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_CLIENT);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  session_->OnSetting(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  EXPECT_CALL(*stream_, WriteHeadersMock(false));
+  EXPECT_CALL(*session_, WritevData(stream_->id(), _, _, _, _, _))
+      .Times(AnyNumber());
+
+  quiche::HttpHeaderBlock request_headers;
+  request_headers[":method"] = "CONNECT";
+  request_headers[":protocol"] = "webtransport-h3";
+  request_headers["wt-available-protocols"] = R"("moqt-00", "moqt-01")";
+  stream_->WriteHeaders(std::move(request_headers), /*fin=*/false, nullptr);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+  EXPECT_EQ(stream_->id(), stream_->web_transport()->id());
+
+  quiche::HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  response_headers["wt-protocol"] = "\"moqt-01\"";
+  stream_->web_transport()->HeadersReceived(response_headers);
+  EXPECT_TRUE(stream_->web_transport()->ready());
+  EXPECT_EQ(stream_->web_transport()->GetNegotiatedSubprotocol(), "moqt-01");
+}
+
+TEST_P(QuicSpdyStreamTest, RejectLegacyProtocolTokenInDraft17AsServer) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_SERVER);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  headers_[":method"] = "CONNECT";
+  headers_[":protocol"] = "webtransport";
+  stream_->OnStreamPriority(spdy::SpdyStreamPrecedence(kV3HighestPriority));
+  ProcessHeaders(false, headers_);
+  EXPECT_EQ(stream_->web_transport(), nullptr);
+}
+
+TEST_P(QuicSpdyStreamTest, ProcessWebTransportHeadersAsServerDraft17) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_SERVER);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  headers_[":method"] = "CONNECT";
+  headers_[":protocol"] = "webtransport-h3";
+  stream_->OnStreamPriority(spdy::SpdyStreamPrecedence(kV3HighestPriority));
+  ProcessHeaders(false, headers_);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+  EXPECT_EQ(stream_->id(), stream_->web_transport()->id());
+}
+
+TEST_P(QuicSpdyStreamTest, WebTransportDraft17AlpnErrorOnUnOfferedSubprotocol) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_CLIENT);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  session_->OnSetting(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  EXPECT_CALL(*stream_, WriteHeadersMock(false));
+  EXPECT_CALL(*session_, WritevData(stream_->id(), _, _, _, _, _))
+      .Times(AnyNumber());
+
+  quiche::HttpHeaderBlock request_headers;
+  request_headers[":method"] = "CONNECT";
+  request_headers[":protocol"] = "webtransport-h3";
+  request_headers["wt-available-protocols"] = R"("moqt-00", "moqt-01")";
+  stream_->WriteHeaders(std::move(request_headers), /*fin=*/false, nullptr);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+
+  EXPECT_CALL(*session_, MaybeSendRstStreamFrame(
+                             stream_->id(),
+                             QuicResetStreamError::FromIetf(
+                                 QuicWebTransportHttp3ErrorCode::WT_ALPN_ERROR),
+                             _));
+  EXPECT_CALL(
+      *session_,
+      MaybeSendStopSendingFrame(
+          stream_->id(), QuicResetStreamError::FromIetf(
+                             QuicWebTransportHttp3ErrorCode::WT_ALPN_ERROR)));
+
+  quiche::HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  response_headers["wt-protocol"] = "\"moqt-02\"";
+  stream_->web_transport()->HeadersReceived(response_headers);
+  EXPECT_FALSE(stream_->web_transport()->ready());
+}
+
+TEST_P(QuicSpdyStreamTest, WebTransportDraft17IgnoresMalformedSubprotocol) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_CLIENT);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  session_->OnSetting(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  EXPECT_CALL(*stream_, WriteHeadersMock(false));
+  EXPECT_CALL(*session_, WritevData(stream_->id(), _, _, _, _, _))
+      .Times(AnyNumber());
+
+  quiche::HttpHeaderBlock request_headers;
+  request_headers[":method"] = "CONNECT";
+  request_headers[":protocol"] = "webtransport-h3";
+  request_headers["wt-available-protocols"] = R"("moqt-00", "moqt-01")";
+  stream_->WriteHeaders(std::move(request_headers), /*fin=*/false, nullptr);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+
+  EXPECT_CALL(*session_, MaybeSendRstStreamFrame(_, _, _)).Times(0);
+  EXPECT_CALL(*session_, MaybeSendStopSendingFrame(_, _)).Times(0);
+
+  quiche::HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  response_headers["wt-protocol"] = "12345.67";
+  stream_->web_transport()->HeadersReceived(response_headers);
+  EXPECT_TRUE(stream_->web_transport()->ready());
+  EXPECT_EQ(stream_->web_transport()->GetNegotiatedSubprotocol(), std::nullopt);
+}
+
+TEST_P(QuicSpdyStreamTest,
+       WebTransportDraft17CapsuleParseFailureResetsWithMessageError) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_SERVER);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft17Only);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft17Only);
+
+  headers_[":method"] = "CONNECT";
+  headers_[":scheme"] = "https";
+  headers_[":authority"] = "localhost";
+  headers_[":path"] = "/";
+  headers_[":protocol"] = "webtransport-h3";
+  stream_->OnStreamPriority(spdy::SpdyStreamPrecedence(kV3HighestPriority));
+  ProcessHeaders(false, headers_);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+
+  EXPECT_CALL(*session_,
+              MaybeSendRstStreamFrame(stream_->id(),
+                                      QuicResetStreamError::FromIetf(
+                                          QuicHttp3ErrorCode::MESSAGE_ERROR),
+                                      _));
+  EXPECT_CALL(*session_,
+              MaybeSendStopSendingFrame(
+                  stream_->id(), QuicResetStreamError::FromIetf(
+                                     QuicHttp3ErrorCode::MESSAGE_ERROR)));
+  stream_->OnCapsuleParseFailure("malformed capsule");
+}
+
+TEST_P(QuicSpdyStreamTest,
+       WebTransportDraft07CapsuleParseFailureResetsWithBadApplicationPayload) {
+  if (!IsIetfQuic()) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft07Only(
+      {WebTransportHttp3Version::kDraft07});
+  InitializeWithPerspective(kShouldProcessData, Perspective::IS_SERVER);
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->EnableWebTransport(kDraft07Only);
+  QuicSpdySessionPeer::EnableWebTransport(session_.get(), kDraft07Only);
+
+  headers_[":method"] = "CONNECT";
+  headers_[":protocol"] = "webtransport";
+  stream_->OnStreamPriority(spdy::SpdyStreamPrecedence(kV3HighestPriority));
+  ProcessHeaders(false, headers_);
+  ASSERT_TRUE(stream_->web_transport() != nullptr);
+
+  EXPECT_CALL(
+      *session_,
+      MaybeSendRstStreamFrame(
+          stream_->id(),
+          QuicResetStreamError::FromInternal(QUIC_BAD_APPLICATION_PAYLOAD), _));
+  EXPECT_CALL(*session_, MaybeSendStopSendingFrame(
+                             stream_->id(), QuicResetStreamError::FromInternal(
+                                                QUIC_BAD_APPLICATION_PAYLOAD)));
+  stream_->OnCapsuleParseFailure("malformed capsule");
+}
+
 TEST_P(QuicSpdyStreamTest, IncomingWebTransportStreamWhenUnsupported) {
   if (!IsIetfQuic()) {
     return;

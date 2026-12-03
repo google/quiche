@@ -144,6 +144,10 @@ enum class WebTransportHttp3Version : uint8_t {
   // See the changelog in the appendix for differences between draft-02 and
   // draft-07.
   kDraft07,
+  // <https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html>
+  // Uses SETTINGS_WT_ENABLED (0x20b8933b), `:protocol = "webtransport-h3"`,
+  // and dedicated WebTransport HTTP/3 error codes.
+  kDraft17,
 };
 using WebTransportHttp3VersionSet = BitMask<WebTransportHttp3Version, uint8_t>;
 

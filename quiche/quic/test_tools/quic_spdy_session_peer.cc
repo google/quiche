@@ -113,10 +113,11 @@ HttpDatagramSupport QuicSpdySessionPeer::LocalHttpDatagramSupport(
 }
 
 // static
-void QuicSpdySessionPeer::EnableWebTransport(QuicSpdySession* session) {
+void QuicSpdySessionPeer::EnableWebTransport(
+    QuicSpdySession* session, WebTransportHttp3VersionSet versions) {
   QUICHE_DCHECK(session->WillNegotiateWebTransport());
   SetHttpDatagramSupport(session, HttpDatagramSupport::kRfc);
-  session->peer_web_transport_versions_ = kDefaultSupportedWebTransportVersions;
+  session->peer_web_transport_versions_ = versions;
 }
 
 }  // namespace test

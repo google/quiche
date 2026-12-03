@@ -53,7 +53,9 @@ class QuicSpdySessionPeer {
   static void SetHttpDatagramSupport(QuicSpdySession* session,
                                      HttpDatagramSupport http_datagram_support);
   static HttpDatagramSupport LocalHttpDatagramSupport(QuicSpdySession* session);
-  static void EnableWebTransport(QuicSpdySession* session);
+  static void EnableWebTransport(QuicSpdySession* session,
+                                 WebTransportHttp3VersionSet versions =
+                                     kDefaultSupportedWebTransportVersions);
 };
 
 }  // namespace test

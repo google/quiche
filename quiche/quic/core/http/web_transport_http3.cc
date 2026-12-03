@@ -192,7 +192,9 @@ void WebTransportHttp3::HeadersReceived(
       rejection_reason_ = WebTransportHttp3RejectionReason::kWrongStatusCode;
       return;
     }
-    MaybeSetSubprotocolFromResponseHeaders(headers);
+    if (!MaybeSetSubprotocolFromResponseHeaders(headers)) {
+      return;
+    }
   }
 
   QUIC_DVLOG(1) << ENDPOINT << "WebTransport session " << id_ << " ready.";
@@ -482,20 +484,26 @@ uint64_t WebTransportErrorToHttp3(
          webtransport_error_code / 0x1e;
 }
 
-void WebTransportHttp3::MaybeSetSubprotocolFromResponseHeaders(
+bool WebTransportHttp3::MaybeSetSubprotocolFromResponseHeaders(
     const quiche::HttpHeaderBlock& headers) {
   auto subprotocol_it = headers.find(webtransport::kSubprotocolResponseHeader);
   if (subprotocol_it == headers.end()) {
-    return;
+    return true;
   }
 
+  const bool is_unoffered_subprotocol_fatal =
+      session_->SupportedWebTransportVersion() >=
+      WebTransportHttp3Version::kDraft17;
   absl::StatusOr<std::string> subprotocol =
       webtransport::ParseSubprotocolResponseHeader(subprotocol_it->second);
   if (!subprotocol.ok()) {
+    // Per draft-ietf-webtrans-http3-17 Section 3.3, a malformed WT-Protocol
+    // header MUST be ignored so that application protocol negotiation remains
+    // optional.
     QUIC_DVLOG(1) << ENDPOINT
                   << "WebTransport server has malformed WT-Protocol "
-                     "header, ignoring.";
-    return;
+                     "header; ignoring.";
+    return true;
   }
 
   if (session_->perspective() == Perspective::IS_CLIENT &&
@@ -503,11 +511,18 @@ void WebTransportHttp3::MaybeSetSubprotocolFromResponseHeaders(
     QUIC_DVLOG(1) << ENDPOINT
                   << "WebTransport server has offered a subprotocol value \""
                   << *subprotocol
-                  << "\", which was not one of the ones offered, ignoring.";
-    return;
+                  << "\", which was not one of the ones offered.";
+    if (is_unoffered_subprotocol_fatal) {
+      rejection_reason_ = WebTransportHttp3RejectionReason::kInvalidSubprotocol;
+      connect_stream_->ResetWithError(QuicResetStreamError::FromIetf(
+          QuicWebTransportHttp3ErrorCode::WT_ALPN_ERROR));
+      return false;
+    }
+    return true;
   }
 
   subprotocol_selected_ = *std::move(subprotocol);
+  return true;
 }
 
 }  // namespace quic

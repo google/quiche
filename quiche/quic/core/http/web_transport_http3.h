@@ -38,6 +38,7 @@ enum class WebTransportHttp3RejectionReason {
   kWrongStatusCode,
   kMissingDraftVersion,
   kUnsupportedDraftVersion,
+  kInvalidSubprotocol,
 };
 
 // A session of WebTransport over HTTP/3.  The session is owned by
@@ -138,7 +139,10 @@ class QUICHE_EXPORT WebTransportHttp3
   std::optional<std::string> GetNegotiatedSubprotocol() const override {
     return subprotocol_selected_;
   }
-  void MaybeSetSubprotocolFromResponseHeaders(
+  // Parses and validates the WT-Protocol response header. Returns false if a
+  // draft-17 client rejects an unoffered subprotocol value and resets the
+  // CONNECT stream with WT_ALPN_ERROR; returns true otherwise.
+  bool MaybeSetSubprotocolFromResponseHeaders(
       const quiche::HttpHeaderBlock& headers);
 
  private:

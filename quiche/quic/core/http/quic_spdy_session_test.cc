@@ -553,6 +553,9 @@ class QuicSpdySessionTestBase : public QuicTestWithParam<ParsedQuicVersion> {
     if (versions.IsSet(WebTransportHttp3Version::kDraft07)) {
       settings.values[SETTINGS_WEBTRANS_MAX_SESSIONS_DRAFT07] = 16;
     }
+    if (versions.IsSet(WebTransportHttp3Version::kDraft17)) {
+      settings.values[SETTINGS_WT_ENABLED_DRAFT17] = 1;
+    }
     settings.values[SETTINGS_ENABLE_CONNECT_PROTOCOL] = 1;
     std::string data = std::string(1, kControlStream) +
                        HttpEncoder::SerializeSettingsFrame(settings);
@@ -574,7 +577,10 @@ class QuicSpdySessionTestBase : public QuicTestWithParam<ParsedQuicVersion> {
         static_cast<QuicSpdyStream*>(session_->GetOrCreateStream(session_id));
     QuicHeaderList headers;
     headers.OnHeader(":method", "CONNECT");
-    headers.OnHeader(":protocol", "webtransport");
+    headers.OnHeader(":protocol", session_->SupportedWebTransportVersion() ==
+                                          WebTransportHttp3Version::kDraft17
+                                      ? "webtransport-h3"
+                                      : "webtransport");
     stream->OnStreamHeaderList(/*fin=*/true, 0, headers);
     WebTransportHttp3* web_transport =
         session_->GetWebTransportSession(session_id);
@@ -4223,6 +4229,165 @@ TEST_P(QuicSpdySessionTestClient, WebTransportSettingVersionMismatch) {
       WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft02}));
   EXPECT_FALSE(session_->SupportsWebTransport());
   EXPECT_EQ(session_->SupportedWebTransportVersion(), std::nullopt);
+}
+
+TEST_P(QuicSpdySessionTestClient, WebTransportSettingDraft17OnlyBothSides) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  EXPECT_FALSE(session_->SupportsWebTransport());
+  CompleteHandshake();
+  ReceiveWebTransportSettings(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+  EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+  EXPECT_TRUE(session_->SupportsWebTransport());
+  EXPECT_EQ(session_->SupportedWebTransportVersion(),
+            WebTransportHttp3Version::kDraft17);
+}
+
+TEST_P(QuicSpdySessionTestClient,
+       WebTransportSettingDraft17PreferredOverDraft07) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft07,
+                                   WebTransportHttp3Version::kDraft17}));
+
+  CompleteHandshake();
+  ReceiveWebTransportSettings(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft07,
+                                   WebTransportHttp3Version::kDraft17}));
+  EXPECT_TRUE(session_->SupportsWebTransport());
+  EXPECT_EQ(session_->SupportedWebTransportVersion(),
+            WebTransportHttp3Version::kDraft17);
+}
+
+TEST_P(QuicSpdySessionTestClient, WebTransportSettingDraft17InvalidValue) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  CompleteHandshake();
+  EXPECT_CALL(*connection_,
+              CloseConnection(QUIC_HTTP_INVALID_SETTING_VALUE, _, _));
+  SettingsFrame settings;
+  settings.values[SETTINGS_WT_ENABLED_DRAFT17] = 2;
+  std::string data = std::string(1, kControlStream) +
+                     HttpEncoder::SerializeSettingsFrame(settings);
+  QuicStreamId control_stream_id =
+      GetNthServerInitiatedUnidirectionalStreamId(transport_version(), 3);
+  QuicStreamFrame frame(control_stream_id, /*fin=*/false, /*offset=*/0, data);
+  EXPECT_QUIC_PEER_BUG(
+      session_->OnStreamFrame(frame),
+      "Received SETTINGS_WT_ENABLED_DRAFT17 with invalid value 2");
+}
+
+TEST_P(QuicSpdySessionTestClient,
+       WebTransportSettingDraft17IgnoredWhenUnsupported) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      kDefaultSupportedWebTransportVersions);
+
+  CompleteHandshake();
+  EXPECT_CALL(*connection_, CloseConnection(_, _, _)).Times(0);
+  SettingsFrame settings;
+  settings.values[SETTINGS_WT_ENABLED_DRAFT17] = 2;
+  std::string data = std::string(1, kControlStream) +
+                     HttpEncoder::SerializeSettingsFrame(settings);
+  QuicStreamId control_stream_id =
+      GetNthServerInitiatedUnidirectionalStreamId(transport_version(), 3);
+  QuicStreamFrame frame(control_stream_id, /*fin=*/false, /*offset=*/0, data);
+  session_->OnStreamFrame(frame);
+  EXPECT_FALSE(session_->SupportsWebTransport());
+}
+
+TEST_P(QuicSpdySessionTestServer, WebTransportDraft17SessionGoneErrorCode) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  CompleteHandshake();
+  ReceiveWebTransportSettings(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  QuicStreamId session_id =
+      GetNthClientInitiatedBidirectionalStreamId(transport_version(), 1);
+  ReceiveWebTransportSession(session_id);
+  QuicStreamId data_stream_id =
+      GetNthClientInitiatedUnidirectionalStreamId(transport_version(), 4);
+  ReceiveWebTransportUnidirectionalStream(session_id, data_stream_id);
+
+  bool saw_session_gone = false;
+  EXPECT_CALL(*connection_, SendControlFrame(_))
+      .WillRepeatedly([&saw_session_gone](const QuicFrame& frame) {
+        if (frame.type == STOP_SENDING_FRAME &&
+            frame.stop_sending_frame.ietf_error_code ==
+                static_cast<uint64_t>(
+                    QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE)) {
+          saw_session_gone = true;
+        }
+        return ClearControlFrame(frame);
+      });
+  EXPECT_CALL(*connection_, OnStreamReset(session_id, _));
+  EXPECT_CALL(*connection_, OnStreamReset(data_stream_id, _));
+  session_->ResetStream(session_id, QUIC_STREAM_INTERNAL_ERROR);
+  EXPECT_TRUE(saw_session_gone);
+}
+
+TEST_P(QuicSpdySessionTestServer,
+       WebTransportDraft17BufferedStreamsLimitErrorCode) {
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(HttpDatagramSupport::kRfc);
+  session_->set_locally_supported_web_transport_versions(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  CompleteHandshake();
+  ReceiveWebTransportSettings(
+      WebTransportHttp3VersionSet({WebTransportHttp3Version::kDraft17}));
+
+  QuicStreamId session_id =
+      GetNthClientInitiatedBidirectionalStreamId(transport_version(), 1);
+  int rejected_count = 0;
+  EXPECT_CALL(*connection_, SendControlFrame(_))
+      .WillRepeatedly([&rejected_count](const QuicFrame& frame) {
+        if (frame.type == STOP_SENDING_FRAME &&
+            frame.stop_sending_frame.ietf_error_code ==
+                static_cast<uint64_t>(QuicWebTransportHttp3ErrorCode::
+                                          WT_BUFFERED_STREAM_REJECTED)) {
+          ++rejected_count;
+        }
+        return ClearControlFrame(frame);
+      });
+  EXPECT_CALL(*connection_, OnStreamReset(_, _)).Times(2);
+  for (size_t i = 0; i < kMaxUnassociatedWebTransportStreams + 2; ++i) {
+    QuicStreamId data_stream_id =
+        GetNthClientInitiatedUnidirectionalStreamId(transport_version(), 4 + i);
+    ReceiveWebTransportUnidirectionalStream(session_id, data_stream_id);
+  }
+  EXPECT_EQ(rejected_count, 2);
 }
 
 TEST_P(QuicSpdySessionTestClient, WebTransportSettingSetToZero) {

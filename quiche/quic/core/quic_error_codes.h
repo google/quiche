@@ -114,8 +114,10 @@ enum QuicRstStreamErrorCode : uint32_t {
   QUIC_STREAM_WEBTRANSPORT_BUFFERED_STREAMS_LIMIT_EXCEEDED = 37,
   // Application layer done with the current stream.
   QUIC_APPLICATION_DONE_WITH_STREAM = 38,
+  // An HTTP message was malformed and cannot be processed (H3_MESSAGE_ERROR).
+  QUIC_STREAM_MESSAGE_ERROR = 39,
   // No error. Used as bound while iterating.
-  QUIC_STREAM_LAST_ERROR = 39,
+  QUIC_STREAM_LAST_ERROR = 40,
 };
 // QuicRstStreamErrorCode is encoded as a single octet on-the-wire.
 static_assert(static_cast<int>(QUIC_STREAM_LAST_ERROR) <=

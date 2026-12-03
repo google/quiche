@@ -55,6 +55,16 @@ using ::quiche::HttpHeaderBlock;
 
 namespace quic {
 
+namespace {
+
+absl::string_view ExpectedWebTransportProtocol(
+    WebTransportHttp3Version version) {
+  return version >= WebTransportHttp3Version::kDraft17 ? "webtransport-h3"
+                                                       : "webtransport";
+}
+
+}  // namespace
+
 // Visitor of HttpDecoder that passes data frame to QuicSpdyStream and closes
 // the connection on unexpected frames.
 class QuicSpdyStream::HttpDecoderVisitor : public HttpDecoder::Visitor {
@@ -1399,7 +1409,9 @@ bool QuicSpdyStream::CanWriteNewBodyData(QuicByteCount write_size) const {
 }
 
 void QuicSpdyStream::MaybeProcessReceivedWebTransportHeaders() {
-  if (!spdy_session_->SupportsWebTransport()) {
+  std::optional<WebTransportHttp3Version> wt_version =
+      spdy_session_->SupportedWebTransportVersion();
+  if (!wt_version.has_value()) {
     return;
   }
   if (session()->perspective() != Perspective::IS_SERVER) {
@@ -1430,7 +1442,8 @@ void QuicSpdyStream::MaybeProcessReceivedWebTransportHeaders() {
     }
   }
 
-  if (method != "CONNECT" || protocol != "webtransport") {
+  if (method != "CONNECT" ||
+      protocol != ExpectedWebTransportProtocol(*wt_version)) {
     return;
   }
 
@@ -1474,7 +1487,9 @@ void QuicSpdyStream::MaybeProcessPriorityHeader() {
 
 void QuicSpdyStream::MaybeProcessSentWebTransportHeaders(
     quiche::HttpHeaderBlock& headers) {
-  if (!spdy_session_->SupportsWebTransport()) {
+  std::optional<WebTransportHttp3Version> wt_version =
+      spdy_session_->SupportedWebTransportVersion();
+  if (!wt_version.has_value()) {
     return;
   }
   if (session()->perspective() != Perspective::IS_CLIENT) {
@@ -1490,12 +1505,12 @@ void QuicSpdyStream::MaybeProcessSentWebTransportHeaders(
   if (method_it == headers.end() || protocol_it == headers.end()) {
     return;
   }
-  if (method_it->second != "CONNECT" || protocol_it->second != "webtransport") {
+  if (method_it->second != "CONNECT" ||
+      protocol_it->second != ExpectedWebTransportProtocol(*wt_version)) {
     return;
   }
 
-  if (spdy_session_->SupportedWebTransportVersion() ==
-      WebTransportHttp3Version::kDraft02) {
+  if (*wt_version == WebTransportHttp3Version::kDraft02) {
     headers["sec-webtransport-http3-draft02"] = "1";
   }
 
@@ -1676,6 +1691,13 @@ bool QuicSpdyStream::OnCapsule(const Capsule& capsule) {
 
 void QuicSpdyStream::OnCapsuleParseFailure(absl::string_view error_message) {
   QUIC_DLOG(ERROR) << ENDPOINT << "Capsule parse failure: " << error_message;
+  if (web_transport_ != nullptr &&
+      spdy_session_->SupportedWebTransportVersion() >=
+          WebTransportHttp3Version::kDraft17) {
+    ResetWithError(
+        QuicResetStreamError::FromIetf(QuicHttp3ErrorCode::MESSAGE_ERROR));
+    return;
+  }
   Reset(QUIC_BAD_APPLICATION_PAYLOAD);
 }
 

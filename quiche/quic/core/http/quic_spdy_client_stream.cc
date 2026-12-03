@@ -99,7 +99,9 @@ void QuicSpdyClientStream::OnInitialHeadersComplete(
       // The request was rejected by WebTransport, typically due to not having a
       // 2xx status.  The reason we're using Reset() here rather than closing
       // cleanly is to avoid having to process the response body.
-      Reset(QUIC_STREAM_CANCELLED);
+      if (!rst_sent()) {
+        Reset(QUIC_STREAM_CANCELLED);
+      }
       return;
     }
   }

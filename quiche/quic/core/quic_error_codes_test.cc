@@ -127,11 +127,15 @@ TEST_F(QuicRstErrorCodesTest,
         static_cast<uint64_t>(QuicHttp3ErrorCode::REQUEST_REJECTED),
         static_cast<uint64_t>(QuicHttp3ErrorCode::REQUEST_CANCELLED),
         static_cast<uint64_t>(QuicHttp3ErrorCode::REQUEST_INCOMPLETE),
+        static_cast<uint64_t>(QuicHttp3ErrorCode::MESSAGE_ERROR),
         static_cast<uint64_t>(QuicHttp3ErrorCode::CONNECT_ERROR),
         static_cast<uint64_t>(QuicHttp3ErrorCode::VERSION_FALLBACK),
         static_cast<uint64_t>(QuicHttpQpackErrorCode::DECOMPRESSION_FAILED),
         static_cast<uint64_t>(QuicHttpQpackErrorCode::ENCODER_STREAM_ERROR),
-        static_cast<uint64_t>(QuicHttpQpackErrorCode::DECODER_STREAM_ERROR)}) {
+        static_cast<uint64_t>(QuicHttpQpackErrorCode::DECODER_STREAM_ERROR),
+        static_cast<uint64_t>(QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE),
+        static_cast<uint64_t>(
+            QuicWebTransportHttp3ErrorCode::WT_BUFFERED_STREAM_REJECTED)}) {
     QuicRstStreamErrorCode rst_stream_error_code =
         IetfResetStreamErrorCodeToRstStreamErrorCode(wire_code);
     EXPECT_EQ(wire_code, RstStreamErrorCodeToIetfResetStreamErrorCode(

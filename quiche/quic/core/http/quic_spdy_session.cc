@@ -655,6 +655,13 @@ void QuicSpdySession::FillSettingsFrame() {
       settings_.values[SETTINGS_WEBTRANS_MAX_SESSIONS_DRAFT07] =
           kDefaultMaxWebTransportSessions;
     }
+    if (versions.IsSet(WebTransportHttp3Version::kDraft17)) {
+      QUICHE_BUG_IF(
+          WT_draft17_enabled_extended_connect_disabled,
+          perspective() == Perspective::IS_SERVER && !allow_extended_connect())
+          << "WebTransport draft-17 enabled, but extended CONNECT is not";
+      settings_.values[SETTINGS_WT_ENABLED_DRAFT17] = 1;
+    }
   }
   if (allow_extended_connect()) {
     settings_.values[SETTINGS_ENABLE_CONNECT_PROTOCOL] = 1;
@@ -1381,6 +1388,22 @@ bool QuicSpdySession::OnSetting(uint64_t id, uint64_t value) {
             max_webtransport_sessions_[WebTransportHttp3Version::kDraft07] =
                 value;
           }
+        }
+        break;
+      case SETTINGS_WT_ENABLED_DRAFT17:
+        if (!WillNegotiateWebTransport() ||
+            !LocallySupportedWebTransportVersions().IsSet(
+                WebTransportHttp3Version::kDraft17)) {
+          break;
+        }
+        QUIC_DVLOG(1) << ENDPOINT
+                      << "SETTINGS_WT_ENABLED_DRAFT17 received with value "
+                      << value;
+        if (!VerifySettingIsZeroOrOne(id, value)) {
+          return false;
+        }
+        if (value == 1) {
+          peer_web_transport_versions_.Set(WebTransportHttp3Version::kDraft17);
         }
         break;
       default:

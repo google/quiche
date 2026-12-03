@@ -61,6 +61,7 @@ const char* QuicRstStreamErrorCodeToString(QuicRstStreamErrorCode error) {
     RETURN_STRING_LITERAL(
         QUIC_STREAM_WEBTRANSPORT_BUFFERED_STREAMS_LIMIT_EXCEEDED);
     RETURN_STRING_LITERAL(QUIC_APPLICATION_DONE_WITH_STREAM);
+    RETURN_STRING_LITERAL(QUIC_STREAM_MESSAGE_ERROR);
     RETURN_STRING_LITERAL(QUIC_STREAM_LAST_ERROR);
   }
   // Return a default value so that we return this when |error| doesn't match
@@ -934,11 +935,15 @@ uint64_t RstStreamErrorCodeToIetfResetStreamErrorCode(
     case QUIC_STREAM_UNKNOWN_APPLICATION_ERROR_CODE:
       return static_cast<uint64_t>(QuicHttp3ErrorCode::INTERNAL_ERROR);
     case QUIC_STREAM_WEBTRANSPORT_SESSION_GONE:
-      return static_cast<uint64_t>(QuicHttp3ErrorCode::CONNECT_ERROR);
+      return static_cast<uint64_t>(
+          QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE);
     case QUIC_STREAM_WEBTRANSPORT_BUFFERED_STREAMS_LIMIT_EXCEEDED:
-      return static_cast<uint64_t>(QuicHttp3ErrorCode::CONNECT_ERROR);
+      return static_cast<uint64_t>(
+          QuicWebTransportHttp3ErrorCode::WT_BUFFERED_STREAM_REJECTED);
     case QUIC_APPLICATION_DONE_WITH_STREAM:
       return static_cast<uint64_t>(QuicHttp3ErrorCode::GENERAL_PROTOCOL_ERROR);
+    case QUIC_STREAM_MESSAGE_ERROR:
+      return static_cast<uint64_t>(QuicHttp3ErrorCode::MESSAGE_ERROR);
     case QUIC_STREAM_LAST_ERROR:
       return static_cast<uint64_t>(QuicHttp3ErrorCode::INTERNAL_ERROR);
   }
@@ -978,6 +983,8 @@ QuicRstStreamErrorCode IetfResetStreamErrorCodeToRstStreamErrorCode(
       return QUIC_STREAM_CANCELLED;
     case static_cast<uint64_t>(QuicHttp3ErrorCode::REQUEST_INCOMPLETE):
       return QUIC_STREAM_REQUEST_INCOMPLETE;
+    case static_cast<uint64_t>(QuicHttp3ErrorCode::MESSAGE_ERROR):
+      return QUIC_STREAM_MESSAGE_ERROR;
     case static_cast<uint64_t>(QuicHttp3ErrorCode::CONNECT_ERROR):
       return QUIC_STREAM_CONNECT_ERROR;
     case static_cast<uint64_t>(QuicHttp3ErrorCode::VERSION_FALLBACK):
@@ -988,6 +995,11 @@ QuicRstStreamErrorCode IetfResetStreamErrorCodeToRstStreamErrorCode(
       return QUIC_STREAM_ENCODER_STREAM_ERROR;
     case static_cast<uint64_t>(QuicHttpQpackErrorCode::DECODER_STREAM_ERROR):
       return QUIC_STREAM_DECODER_STREAM_ERROR;
+    case static_cast<uint64_t>(QuicWebTransportHttp3ErrorCode::WT_SESSION_GONE):
+      return QUIC_STREAM_WEBTRANSPORT_SESSION_GONE;
+    case static_cast<uint64_t>(
+        QuicWebTransportHttp3ErrorCode::WT_BUFFERED_STREAM_REJECTED):
+      return QUIC_STREAM_WEBTRANSPORT_BUFFERED_STREAMS_LIMIT_EXCEEDED;
   }
   return QUIC_STREAM_UNKNOWN_APPLICATION_ERROR_CODE;
 }

@@ -12,6 +12,7 @@
 #include "quiche/quic/core/crypto/null_encrypter.h"
 #include "quiche/quic/core/http/quic_spdy_client_session.h"
 #include "quiche/quic/core/http/spdy_utils.h"
+#include "quiche/quic/core/http/web_transport_http3.h"
 #include "quiche/quic/core/quic_error_codes.h"
 #include "quiche/quic/core/quic_utils.h"
 #include "quiche/quic/platform/api/quic_logging.h"
@@ -49,10 +50,23 @@ class MockQuicSpdyClientSession : public QuicSpdyClientSession {
   MOCK_METHOD(bool, WriteControlFrame,
               (const QuicFrame& frame, TransmissionType type), (override));
 
+  WebTransportHttp3VersionSet LocallySupportedWebTransportVersions()
+      const override {
+    return web_transport_versions_;
+  }
+  HttpDatagramSupport LocalHttpDatagramSupport() override {
+    return web_transport_versions_.Any() ? HttpDatagramSupport::kRfc
+                                         : HttpDatagramSupport::kNone;
+  }
+  void set_web_transport_versions(WebTransportHttp3VersionSet versions) {
+    web_transport_versions_ = versions;
+  }
+
   using QuicSession::ActivateStream;
 
  private:
   QuicCryptoClientConfig crypto_config_;
+  WebTransportHttp3VersionSet web_transport_versions_;
 };
 
 class QuicSpdyClientStreamTest : public QuicTestWithParam<ParsedQuicVersion> {
@@ -448,6 +462,43 @@ TEST_P(QuicSpdyClientStreamTest, CapsulesOnUnsuccessfulResponse) {
   EXPECT_TRUE(h3_datagram_visitor.received_unknown_capsules().empty());
   // Cleanup.
   stream_->UnregisterHttp3DatagramVisitor();
+}
+
+TEST_P(QuicSpdyClientStreamTest,
+       WebTransportDraft17AlpnErrorNotOverwrittenByClientStream) {
+  if (!VersionIsIetfQuic(connection_->transport_version())) {
+    return;
+  }
+
+  constexpr WebTransportHttp3VersionSet kDraft17Only(
+      {WebTransportHttp3Version::kDraft17});
+  session_.set_web_transport_versions(kDraft17Only);
+  session_.OnSetting(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1);
+  QuicSpdySessionPeer::EnableWebTransport(&session_, kDraft17Only);
+
+  HttpHeaderBlock request_headers;
+  request_headers[":method"] = "CONNECT";
+  request_headers[":protocol"] = "webtransport-h3";
+  request_headers["wt-available-protocols"] = R"("moqt-00", "moqt-01")";
+  stream_->SendRequest(std::move(request_headers), "", /*fin=*/false);
+  ASSERT_NE(stream_->web_transport(), nullptr);
+
+  EXPECT_CALL(session_, WriteControlFrame(_, _));
+  EXPECT_CALL(*connection_, OnStreamReset(stream_->id(), _));
+  HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  response_headers["wt-protocol"] = R"("moqt-02")";
+  auto header_list = AsHeaderList(response_headers);
+  stream_->OnStreamHeaderList(
+      /*fin=*/false, header_list.uncompressed_header_bytes(), header_list);
+
+  EXPECT_FALSE(stream_->web_transport()->ready());
+  EXPECT_EQ(stream_->web_transport()->rejection_reason(),
+            WebTransportHttp3RejectionReason::kInvalidSubprotocol);
+  EXPECT_TRUE(stream_->rst_sent());
+  EXPECT_EQ(
+      stream_->ietf_application_error(),
+      static_cast<uint64_t>(QuicWebTransportHttp3ErrorCode::WT_ALPN_ERROR));
 }
 
 }  // namespace
