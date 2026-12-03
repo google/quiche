@@ -72,6 +72,7 @@ QUICHE_FLAG(bool, quiche_reloadable_flag_quic_require_handshake_confirmation, tr
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_reset_server_params_in_reset_ssl, false, false, "If true, reset server_params_ in TlsServerHandshaker::ResetSsl().")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_sampler_remove_obsolete_packets, false, false, "When true, BandwidthSampler::OnPacketSent removes obsolete packets below QuicUnackedPacketMap::GetLeastUnacked() before emplacing new packets.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_send_acks_after_on_can_write2, false, false, "When true, QuicConnection::OnCanWrite() calls visitor_->OnCanWrite() before SendAllPendingAcks(), sends due INITIAL/HANDSHAKE ACKs ahead of control and stream frames, and suppresses due client INITIAL ACKs before INITIAL keys are discarded.")
+QUICHE_FLAG(bool, quiche_reloadable_flag_quic_simplify_waiting_for_settings, false, false, "If true, simplifies the ShouldBufferRequestsUntilSettings() logic.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_test_peer_addr_change_after_normalize, false, false, "If true, QuicConnection::ProcessValidatedPacket will use normalized address to test peer address changes.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_testonly_default_false, false, false, "A testonly reloadable flag that will always default to false.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_testonly_default_true, true, true, "A testonly reloadable flag that will always default to true.")

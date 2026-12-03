@@ -746,7 +746,13 @@ class QUICHE_EXPORT QuicSpdySession
 
   // If ShouldBufferRequestsUntilSettings() is true, all streams that are
   // blocked by that are tracked here.
+  // TODO(vasilvv): remove when --quic_simplify_waiting_for_settings is
+  // deprecated.
   absl::flat_hash_set<QuicStreamId> streams_waiting_for_settings_;
+
+  // If true, instead of waking up streams in `streams_waiting_for_settings_`,
+  // the server will just wake up all client-initiated bidirectional streams.
+  bool simplify_streams_waiting_for_settings_;
 
   // Since WebTransport is versioned by renumbering
   // SETTINGS_WEBTRANSPORT_MAX_SESSIONS, the max sessions value depends on the

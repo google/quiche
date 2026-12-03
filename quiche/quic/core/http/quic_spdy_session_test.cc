@@ -24,6 +24,7 @@
 #include "quiche/quic/core/frames/quic_streams_blocked_frame.h"
 #include "quiche/quic/core/http/http_constants.h"
 #include "quiche/quic/core/http/http_encoder.h"
+#include "quiche/quic/core/http/http_frames.h"
 #include "quiche/quic/core/http/quic_header_list.h"
 #include "quiche/quic/core/http/web_transport_http3.h"
 #include "quiche/quic/core/qpack/qpack_header_table.h"
@@ -599,6 +600,18 @@ class QuicSpdySessionTestBase : public QuicTestWithParam<ParsedQuicVersion> {
     std::string data(buffer, data_writer.length());
     QuicStreamFrame frame(stream_id, /*fin=*/false, /*offset=*/0, data);
     session_->OnStreamFrame(frame);
+  }
+
+  std::string SerializeSimpleRequestHeadersFrame(QuicStreamId stream_id) {
+    HttpHeaderBlock headers;
+    headers[":method"] = "GET";
+    headers[":scheme"] = "https";
+    headers[":authority"] = "www.example.com";
+    headers[":path"] = "/";
+    std::string payload = session_->qpack_encoder()->EncodeHeaderList(
+        stream_id, headers, /*encoder_stream_sent_byte_count=*/nullptr);
+    return absl::StrCat(
+        HttpEncoder::SerializeHeadersFrameHeader(payload.size()), payload);
   }
 
   void TestHttpDatagramSetting(HttpDatagramSupport local_support,
@@ -4439,6 +4452,254 @@ TEST_P(QuicSpdySessionTestServer, WebTransportSetting) {
   ReceiveWebTransportSettings();
   EXPECT_TRUE(session_->SupportsWebTransport());
   EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+}
+
+TEST_P(QuicSpdySessionTestServer, WakeUpRequestsAfterSettingsSimplifyEnabled) {
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, true);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(
+      HttpDatagramSupport::kRfcAndDraft04);
+  session_->set_supports_webtransport(true);
+  CompleteHandshake();
+
+  const QuicStreamId stream_id1 = GetNthClientInitiatedBidirectionalId(0);
+  const QuicStreamId stream_id2 = GetNthClientInitiatedBidirectionalId(1);
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id1, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id1)));
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id2, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id2)));
+
+  TestStream* stream1 =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id1));
+  TestStream* stream2 =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id2));
+  ASSERT_NE(stream1, nullptr);
+  ASSERT_NE(stream2, nullptr);
+  EXPECT_FALSE(session_->ShouldProcessIncomingRequests());
+  EXPECT_FALSE(stream1->headers_decompressed());
+  EXPECT_FALSE(stream2->headers_decompressed());
+
+  ReceiveWebTransportSettings();
+  EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+  EXPECT_TRUE(stream1->headers_decompressed());
+  EXPECT_TRUE(stream2->headers_decompressed());
+}
+
+TEST_P(QuicSpdySessionTestServer, WakeUpRequestsAfterSettingsSimplifyDisabled) {
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, false);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(
+      HttpDatagramSupport::kRfcAndDraft04);
+  session_->set_supports_webtransport(true);
+  CompleteHandshake();
+
+  const QuicStreamId stream_id1 = GetNthClientInitiatedBidirectionalId(0);
+  const QuicStreamId stream_id2 = GetNthClientInitiatedBidirectionalId(1);
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id1, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id1)));
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id2, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id2)));
+
+  TestStream* stream1 =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id1));
+  TestStream* stream2 =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id2));
+  ASSERT_NE(stream1, nullptr);
+  ASSERT_NE(stream2, nullptr);
+  EXPECT_FALSE(session_->ShouldProcessIncomingRequests());
+  EXPECT_FALSE(stream1->headers_decompressed());
+  EXPECT_FALSE(stream2->headers_decompressed());
+
+  ReceiveWebTransportSettings();
+  EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+  EXPECT_TRUE(stream1->headers_decompressed());
+  EXPECT_TRUE(stream2->headers_decompressed());
+}
+
+TEST_P(QuicSpdySessionTestServer,
+       OnSettingsFrameSkipsNonRequestAndStoppedStreams) {
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, true);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(
+      HttpDatagramSupport::kRfcAndDraft04);
+  session_->set_supports_webtransport(true);
+  CompleteHandshake();
+
+  // 1. Client-initiated bidirectional stream with buffered request data.
+  const QuicStreamId request_stream_id =
+      GetNthClientInitiatedBidirectionalId(0);
+  session_->OnStreamFrame(
+      QuicStreamFrame(request_stream_id, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(request_stream_id)));
+  TestStream* request_stream =
+      static_cast<TestStream*>(session_->GetActiveStream(request_stream_id));
+  ASSERT_NE(request_stream, nullptr);
+  EXPECT_FALSE(request_stream->headers_decompressed());
+
+  // 2. Client-initiated bidirectional stream with no data yet (safe no-op).
+  const QuicStreamId empty_stream_id = GetNthClientInitiatedBidirectionalId(1);
+  session_->OnStreamFrame(
+      QuicStreamFrame(empty_stream_id, /*fin=*/false, /*offset=*/0, ""));
+  TestStream* empty_stream =
+      static_cast<TestStream*>(session_->GetActiveStream(empty_stream_id));
+  ASSERT_NE(empty_stream, nullptr);
+
+  // 3. Client-initiated bidirectional stream with reading stopped.
+  const QuicStreamId stopped_stream_id =
+      GetNthClientInitiatedBidirectionalId(2);
+  session_->OnStreamFrame(
+      QuicStreamFrame(stopped_stream_id, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stopped_stream_id)));
+  TestStream* stopped_stream =
+      static_cast<TestStream*>(session_->GetActiveStream(stopped_stream_id));
+  ASSERT_NE(stopped_stream, nullptr);
+  stopped_stream->StopReading();
+  EXPECT_TRUE(stopped_stream->reading_stopped());
+  EXPECT_FALSE(stopped_stream->headers_decompressed());
+
+  // 4. Server-initiated bidirectional stream with buffered data.
+  TestStream* server_bidi_stream =
+      session_->CreateOutgoingBidirectionalStream();
+  ASSERT_NE(server_bidi_stream, nullptr);
+  session_->OnStreamFrame(QuicStreamFrame(
+      server_bidi_stream->id(), /*fin=*/false, /*offset=*/0,
+      SerializeSimpleRequestHeadersFrame(server_bidi_stream->id())));
+  EXPECT_FALSE(server_bidi_stream->headers_decompressed());
+
+  // 5. Client-initiated unidirectional stream (non-request stream).
+  const QuicStreamId uni_stream_id =
+      GetNthClientInitiatedUnidirectionalStreamId(transport_version(), 4);
+  ReceiveWebTransportUnidirectionalStream(request_stream_id, uni_stream_id);
+
+  ReceiveWebTransportSettings();
+
+  EXPECT_TRUE(request_stream->headers_decompressed());
+  EXPECT_FALSE(empty_stream->headers_decompressed());
+  EXPECT_FALSE(stopped_stream->headers_decompressed());
+  EXPECT_FALSE(server_bidi_stream->headers_decompressed());
+}
+
+TEST_P(QuicSpdySessionTestServer,
+       OnSettingsFrameStopsWakingStreamsOnConnectionClose) {
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, true);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  session_->set_local_http_datagram_support(
+      HttpDatagramSupport::kRfcAndDraft04);
+  session_->set_supports_webtransport(true);
+  CompleteHandshake();
+
+  // Buffer an unexpected SETTINGS frame on two request streams so whichever one
+  // is visited first closes the connection, and verify iteration stops before
+  // waking the second stream.
+  const std::string invalid_request_frame =
+      HttpEncoder::SerializeSettingsFrame(SettingsFrame());
+  const QuicStreamId stream_id1 = GetNthClientInitiatedBidirectionalId(0);
+  const QuicStreamId stream_id2 = GetNthClientInitiatedBidirectionalId(1);
+  session_->OnStreamFrame(QuicStreamFrame(stream_id1, /*fin=*/false,
+                                          /*offset=*/0, invalid_request_frame));
+  session_->OnStreamFrame(QuicStreamFrame(stream_id2, /*fin=*/false,
+                                          /*offset=*/0, invalid_request_frame));
+
+  EXPECT_CALL(*writer_, WritePacket(_, _, _, _, _, _))
+      .WillRepeatedly(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  EXPECT_CALL(*connection_,
+              CloseConnection(QUIC_HTTP_FRAME_UNEXPECTED_ON_SPDY_STREAM, _, _))
+      .Times(1)
+      .WillOnce(
+          Invoke(connection_, &MockQuicConnection::ReallyCloseConnection));
+  EXPECT_CALL(*connection_,
+              SendConnectionClosePacket(
+                  QUIC_HTTP_FRAME_UNEXPECTED_ON_SPDY_STREAM, _, _))
+      .Times(1)
+      .WillOnce(Invoke(connection_,
+                       &MockQuicConnection::ReallySendConnectionClosePacket));
+
+  ReceiveWebTransportSettings();
+  EXPECT_FALSE(connection_->connected());
+}
+
+TEST_P(QuicSpdySessionTestServer,
+       BsusConnectionOptionIgnoredWhenSimplifyEnabled) {
+  SetQuicReloadableFlag(quic_block_until_settings_received_copt, true);
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, true);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  CompleteHandshake();
+  QuicConfigPeer::SetReceivedConnectionOptions(session_->config(), {kBSUS});
+  session_->OnConfigNegotiated();
+  ASSERT_TRUE(session_->config()->HasClientSentConnectionOption(
+      kBSUS, Perspective::IS_SERVER));
+
+  EXPECT_FALSE(session_->ShouldBufferRequestsUntilSettings());
+  EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+
+  const QuicStreamId stream_id = GetNthClientInitiatedBidirectionalId(0);
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id)));
+  TestStream* stream =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id));
+  ASSERT_NE(stream, nullptr);
+  EXPECT_TRUE(stream->headers_decompressed());
+}
+
+TEST_P(QuicSpdySessionTestServer,
+       BsusConnectionOptionBuffersRequestsWhenSimplifyDisabled) {
+  SetQuicReloadableFlag(quic_block_until_settings_received_copt, true);
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, false);
+  Initialize();
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  CompleteHandshake();
+  QuicConfigPeer::SetReceivedConnectionOptions(session_->config(), {kBSUS});
+  session_->OnConfigNegotiated();
+  ASSERT_TRUE(session_->config()->HasClientSentConnectionOption(
+      kBSUS, Perspective::IS_SERVER));
+
+  EXPECT_TRUE(session_->ShouldBufferRequestsUntilSettings());
+  EXPECT_FALSE(session_->ShouldProcessIncomingRequests());
+
+  const QuicStreamId stream_id = GetNthClientInitiatedBidirectionalId(0);
+  session_->OnStreamFrame(
+      QuicStreamFrame(stream_id, /*fin=*/false, /*offset=*/0,
+                      SerializeSimpleRequestHeadersFrame(stream_id)));
+  TestStream* stream =
+      static_cast<TestStream*>(session_->GetActiveStream(stream_id));
+  ASSERT_NE(stream, nullptr);
+  EXPECT_FALSE(stream->headers_decompressed());
+
+  std::string control_stream_payload =
+      std::string(1, kControlStream) +
+      HttpEncoder::SerializeSettingsFrame(SettingsFrame());
+  QuicStreamId control_stream_id =
+      session_->perspective() == Perspective::IS_SERVER
+          ? GetNthClientInitiatedUnidirectionalStreamId(transport_version(), 3)
+          : GetNthServerInitiatedUnidirectionalStreamId(transport_version(), 3);
+  QuicStreamFrame control_stream_frame(control_stream_id, /*fin=*/false,
+                                       /*offset=*/0, control_stream_payload);
+  session_->OnStreamFrame(control_stream_frame);
+
+  EXPECT_TRUE(session_->ShouldProcessIncomingRequests());
+  EXPECT_TRUE(stream->headers_decompressed());
 }
 
 TEST_P(QuicSpdySessionTestServer, BufferingIncomingStreams) {

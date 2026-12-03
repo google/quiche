@@ -8600,9 +8600,10 @@ TEST_P(EndToEndTest, TlsSessionTicketCreationTime) {
 
 TEST_P(EndToEndTest, BlockServerUntilSettingsReceived) {
   SetQuicReloadableFlag(quic_block_until_settings_received_copt, true);
+  SetQuicReloadableFlag(quic_simplify_waiting_for_settings, true);
   // Force loss to test data stream being blocked when SETTINGS are missing.
   SetPacketLossPercentage(30);
-  client_extra_copts_.push_back(kBSUS);
+  enable_web_transport_ = true;
   ASSERT_TRUE(Initialize());
 
   if (!version_.IsIetfQuic()) {
