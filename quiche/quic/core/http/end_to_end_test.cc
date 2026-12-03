@@ -10104,6 +10104,23 @@ TEST_P(EndToEndTest, BundleCryptoWithOtherFramesBundlesHandshakeDone) {
   EXPECT_THAT(one_rtt_crypto_packets, Each(handshake_done_packets[0]));
 }
 
+TEST_P(EndToEndTest, ResponseHeadersCompleteAfterStreamClosesBeforeRead) {
+  ASSERT_TRUE(Initialize());
+  client_->SendRequest("/foo");
+  // Drive the event loop directly without calling ReadNextResponse(), so the
+  // completed stream sits in closed_stream_states_.
+  while (client_->connected() && client_->num_responses() == 0) {
+    client_->event_loop()->RunEventLoopOnce(
+        QuicTime::Delta::FromMilliseconds(50));
+  }
+  ASSERT_EQ(client_->num_responses(), 1u);
+  EXPECT_TRUE(client_->response_headers_complete());
+  EXPECT_TRUE(client_->WaitUntil(
+      60000, [this]() { return client_->response_headers_complete(); }));
+  EXPECT_TRUE(client_->response_complete());
+  EXPECT_EQ(kFooResponseBody, client_->response_body());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

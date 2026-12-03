@@ -663,9 +663,16 @@ bool QuicTestClient::WaitUntil(
   QuicTime::Delta timeout = QuicTime::Delta::FromMilliseconds(timeout_ms);
   const QuicClock* clock = client()->session()->connection()->clock();
   QuicTime end_waiting_time = clock->Now() + timeout;
-  while (connected() && !(trigger.has_value() && (*trigger)()) &&
-         (timeout_ms < 0 || clock->Now() < end_waiting_time)) {
-    event_loop_->RunEventLoopOnce(timeout);
+  while (connected() && !(trigger.has_value() && (*trigger)())) {
+    QuicTime::Delta run_timeout = timeout;
+    if (timeout_ms >= 0) {
+      QuicTime now = clock->Now();
+      if (now >= end_waiting_time) {
+        break;
+      }
+      run_timeout = end_waiting_time - now;
+    }
+    event_loop_->RunEventLoopOnce(run_timeout);
     client_->WaitForEventsPostprocessing();
   }
   ReadNextResponse();
@@ -683,6 +690,14 @@ int64_t QuicTestClient::Send(absl::string_view data) {
 bool QuicTestClient::response_headers_complete() const {
   for (std::pair<QuicStreamId, QuicSpdyClientStream*> stream : open_streams_) {
     if (stream.second->headers_decompressed()) {
+      return true;
+    }
+  }
+  // A stream that received headers and closed inside a single
+  // RunEventLoopOnce() call has already moved to closed_stream_states_ before
+  // ReadNextResponse() runs after WaitUntil()'s loop exits.
+  for (const auto& [id, state] : closed_stream_states_) {
+    if (state.response_headers_complete) {
       return true;
     }
   }
