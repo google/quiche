@@ -611,6 +611,11 @@ TEST(StructuredHeaderTest, SerializeUnparseableDecimals) {
     const char* canonical;
   } float_test_cases[] = {
       {"negative 0", -0.0, "0.0"},
+      {"-0.0001", -0.0001, "0.0"},
+      {"-0.0005 rounds half to even zero", -0.0005, "0.0"},
+      {"negative subnormal", -std::numeric_limits<double>::denorm_min(), "0.0"},
+      {"just below -0.0005 rounds to -0.001", -std::nextafter(0.0005, 1.0),
+       "-0.001"},
       {"0.0001", 0.0001, "0.0"},
       {"0.0000001", 0.0000001, "0.0"},
       {"1.0001", 1.0001, "1.0"},

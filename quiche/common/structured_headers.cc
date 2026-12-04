@@ -663,11 +663,11 @@ class StructuredHeaderSerializer {
                   fabs(decimal_value) >= kTooLargeDecimal)
                 return false;
 
-              // Handle sign separately to simplify the rest of the formatting.
-              if (decimal_value < 0) output_.push_back('-');
-              // Unconditionally take absolute value to ensure that -0 is
-              // serialized as "0.0", with no negative sign, as required by
-              // spec. (4.1.5, step 2).
+              // Save the sign before taking the absolute value and rounding;
+              // emit '-' only if the rounded value is still non-zero so that
+              // values in [-0.0005, 0.0) serialize as "0.0" rather than "-0.0"
+              // ([RFC8941] 4.1.5, steps 2 and 5).
+              const bool is_negative = decimal_value < 0;
               decimal_value = fabs(decimal_value);
               // Exact decimal ties like 0.5015 and 2.0005 are not exact in
               // binary floating point, so `decimal_value * 1000.0` can land 1
@@ -684,6 +684,9 @@ class StructuredHeaderSerializer {
                   std::nearbyint(midpoint / 1000.0 == decimal_value ? midpoint
                                                                     : scaled) /
                   1000.0;
+              if (is_negative && decimal_value > 0.0) {
+                output_.push_back('-');
+              }
 
               // Use standard library functions to write the decimal, and then
               // truncate if necessary to conform to spec.
