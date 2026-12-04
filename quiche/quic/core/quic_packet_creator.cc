@@ -132,6 +132,10 @@ QuicPacketCreator::QuicPacketCreator(QuicConnectionId server_connection_id,
       fully_pad_crypto_handshake_packets_(true),
       latched_hard_max_packet_length_(0),
       max_datagram_frame_size_(0) {
+  if (min_2byte_packet_number_) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_min_2byte_packet_number, 1, 2);
+    packet_.packet_number_length = PACKET_2BYTE_PACKET_NUMBER;
+  }
   SetMaxPacketLength(kDefaultMaxPacketSize);
   if (!framer_->version().IsIetfQuic()) {
     // QUIC+TLS negotiates the maximum datagram frame size via the
@@ -245,8 +249,13 @@ void QuicPacketCreator::UpdatePacketNumberLength(
   const uint64_t current_delta =
       next_packet_number - least_packet_awaited_by_peer;
   const uint64_t delta = std::max(current_delta, max_packets_in_flight);
-  const QuicPacketNumberLength packet_number_length =
+  QuicPacketNumberLength packet_number_length =
       QuicFramer::GetMinPacketNumberLength(QuicPacketNumber(delta * 4));
+  if (min_2byte_packet_number_ &&
+      packet_number_length == PACKET_1BYTE_PACKET_NUMBER) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_min_2byte_packet_number, 2, 2);
+    packet_number_length = PACKET_2BYTE_PACKET_NUMBER;
+  }
   if (packet_.packet_number_length == packet_number_length) {
     return;
   }

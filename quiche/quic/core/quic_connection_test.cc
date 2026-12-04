@@ -4348,7 +4348,8 @@ TEST_P(QuicConnectionTest, SendingZeroBytes) {
 
   // Padding frames are added by v99 to ensure a minimum packet size.
   size_t extra_padding_frames = 0;
-  if (GetParam().version.IsIetfQuic()) {
+  if (GetParam().version.IsIetfQuic() &&
+      !GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
     extra_padding_frames = 1;
   }
 
@@ -9219,7 +9220,11 @@ TEST_P(QuicConnectionTest, SendDatagram) {
 }
 
 TEST_P(QuicConnectionTest, GetCurrentLargestDatagramPayload) {
-  QuicPacketLength expected_largest_payload = 1215;
+  QuicPacketLength expected_largest_payload =
+      connection_.version().IsIetfQuic() &&
+              GetQuicReloadableFlag(quic_min_2byte_packet_number)
+          ? 1214
+          : 1215;
   if (connection_.version().IsIetfQuic()) {
     // QUIC+TLS disallows DATAGRAM frames before the handshake.
     EXPECT_EQ(connection_.GetCurrentLargestDatagramPayload(), 0);

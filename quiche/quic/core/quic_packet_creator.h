@@ -37,6 +37,7 @@
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_versions.h"
 #include "quiche/quic/core/scone.h"
+#include "quiche/quic/platform/api/quic_flags.h"
 #include "quiche/quic/platform/api/quic_socket_address.h"
 #include "quiche/common/platform/api/quiche_export.h"
 #include "quiche/common/platform/api/quiche_logging.h"
@@ -769,6 +770,10 @@ class QUICHE_EXPORT QuicPacketCreator {
   bool append_scone_indicator_ = false;
 
   bool bundle_crypto_with_other_frames_ = false;
+
+  // Latched value of quic_min_2byte_packet_number flag.
+  const bool min_2byte_packet_number_ : 1 =
+      GetQuicReloadableFlag(quic_min_2byte_packet_number);
 };
 
 }  // namespace quic

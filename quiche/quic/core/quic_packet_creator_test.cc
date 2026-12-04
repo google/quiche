@@ -409,7 +409,8 @@ TEST_P(QuicPacketCreatorTest, SerializeFrames) {
     }
     frames_.clear();
     ASSERT_GT(payload_len, 0);  // Must have a frame!
-    size_t min_payload = version.IsIetfQuic() ? 3 : 7;
+    size_t min_payload = QuicPacketCreator::MinPlaintextPacketSize(
+        version, serialized.packet_number_length);
     bool need_padding = (version.IsIetfQuic() && (payload_len < min_payload));
     {
       InSequence s;
@@ -1330,19 +1331,23 @@ TEST_P(QuicPacketCreatorTest, SerializeLargePacketNumberConnectionClosePacket) {
 }
 
 TEST_P(QuicPacketCreatorTest, UpdatePacketSequenceNumberLengthLeastAwaiting) {
+  QuicPacketNumberLength min_packet_number_length =
+      GetQuicReloadableFlag(quic_min_2byte_packet_number)
+          ? PACKET_2BYTE_PACKET_NUMBER
+          : PACKET_1BYTE_PACKET_NUMBER;
   if (!GetParam().version.IsIetfQuic()) {
     EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
     creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
   } else {
-    EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+    EXPECT_EQ(min_packet_number_length,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
   }
 
   QuicPacketCreatorPeer::SetPacketNumber(&creator_, 64);
   creator_.UpdatePacketNumberLength(QuicPacketNumber(2),
                                     10000 / kDefaultMaxPacketSize);
-  EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+  EXPECT_EQ(min_packet_number_length,
             QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
 
   QuicPacketCreatorPeer::SetPacketNumber(&creator_, 64 * 256);
@@ -1366,19 +1371,23 @@ TEST_P(QuicPacketCreatorTest, UpdatePacketSequenceNumberLengthLeastAwaiting) {
 }
 
 TEST_P(QuicPacketCreatorTest, UpdatePacketSequenceNumberLengthCwnd) {
+  QuicPacketNumberLength min_packet_number_length =
+      GetQuicReloadableFlag(quic_min_2byte_packet_number)
+          ? PACKET_2BYTE_PACKET_NUMBER
+          : PACKET_1BYTE_PACKET_NUMBER;
   QuicPacketCreatorPeer::SetPacketNumber(&creator_, 1);
   if (!GetParam().version.IsIetfQuic()) {
     EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
     creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
   } else {
-    EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+    EXPECT_EQ(min_packet_number_length,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
   }
 
   creator_.UpdatePacketNumberLength(QuicPacketNumber(1),
                                     10000 / kDefaultMaxPacketSize);
-  EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+  EXPECT_EQ(min_packet_number_length,
             QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
 
   creator_.UpdatePacketNumberLength(QuicPacketNumber(1),
@@ -1399,19 +1408,23 @@ TEST_P(QuicPacketCreatorTest, UpdatePacketSequenceNumberLengthCwnd) {
 }
 
 TEST_P(QuicPacketCreatorTest, SkipNPacketNumbers) {
+  QuicPacketNumberLength min_packet_number_length =
+      GetQuicReloadableFlag(quic_min_2byte_packet_number)
+          ? PACKET_2BYTE_PACKET_NUMBER
+          : PACKET_1BYTE_PACKET_NUMBER;
   QuicPacketCreatorPeer::SetPacketNumber(&creator_, 1);
   if (!GetParam().version.IsIetfQuic()) {
     EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
     creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
   } else {
-    EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+    EXPECT_EQ(min_packet_number_length,
               QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
   }
   creator_.SkipNPacketNumbers(63, QuicPacketNumber(2),
                               10000 / kDefaultMaxPacketSize);
   EXPECT_EQ(QuicPacketNumber(64), creator_.packet_number());
-  EXPECT_EQ(PACKET_1BYTE_PACKET_NUMBER,
+  EXPECT_EQ(min_packet_number_length,
             QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
 
   creator_.SkipNPacketNumbers(64 * 255, QuicPacketNumber(2),
@@ -1425,6 +1438,39 @@ TEST_P(QuicPacketCreatorTest, SkipNPacketNumbers) {
   EXPECT_EQ(QuicPacketNumber(64 * 256 * 256), creator_.packet_number());
   EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
             QuicPacketCreatorPeer::GetPacketNumberLength(&creator_));
+}
+
+TEST_P(QuicPacketCreatorTest, MinTwoBytePacketNumber) {
+  SetQuicReloadableFlag(quic_min_2byte_packet_number, true);
+  TestPacketCreator creator(connection_id_, &client_framer_, &delegate_,
+                            &producer_);
+  if (!GetParam().version.IsIetfQuic()) {
+    EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
+              QuicPacketCreatorPeer::GetPacketNumberLength(&creator));
+    creator.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+  } else {
+    EXPECT_EQ(PACKET_2BYTE_PACKET_NUMBER,
+              QuicPacketCreatorPeer::GetPacketNumberLength(&creator));
+  }
+
+  // Verify small packet deltas and cwnd never drop below 2-byte packet numbers.
+  QuicPacketCreatorPeer::SetPacketNumber(&creator, 1);
+  creator.UpdatePacketNumberLength(QuicPacketNumber(1), 1);
+  EXPECT_EQ(PACKET_2BYTE_PACKET_NUMBER,
+            QuicPacketCreatorPeer::GetPacketNumberLength(&creator));
+
+  // Verify the flag is latched at construction time.
+  SetQuicReloadableFlag(quic_min_2byte_packet_number, false);
+  creator.UpdatePacketNumberLength(QuicPacketNumber(1), 1);
+  EXPECT_EQ(PACKET_2BYTE_PACKET_NUMBER,
+            QuicPacketCreatorPeer::GetPacketNumberLength(&creator));
+
+  // Verify larger deltas still upgrade beyond 2-byte packet numbers.
+  QuicPacketCreatorPeer::SetPacketNumber(&creator, 64 * 256 * 256);
+  creator.UpdatePacketNumberLength(QuicPacketNumber(2),
+                                   10000 / kDefaultMaxPacketSize);
+  EXPECT_EQ(PACKET_4BYTE_PACKET_NUMBER,
+            QuicPacketCreatorPeer::GetPacketNumberLength(&creator));
 }
 
 TEST_P(QuicPacketCreatorTest, SerializeFrame) {
@@ -1701,7 +1747,9 @@ TEST_P(QuicPacketCreatorTest, SerializeStreamFrameWithPadding) {
   ASSERT_TRUE(serialized_packet_->encrypted_buffer);
   ASSERT_FALSE(serialized_packet_->retransmittable_frames.empty());
   ASSERT_EQ(serialized_packet_->packet_number_length,
-            PACKET_1BYTE_PACKET_NUMBER);
+            GetQuicReloadableFlag(quic_min_2byte_packet_number)
+                ? PACKET_2BYTE_PACKET_NUMBER
+                : PACKET_1BYTE_PACKET_NUMBER);
   {
     InSequence s;
     EXPECT_CALL(framer_visitor_, OnPacket());
@@ -1709,7 +1757,8 @@ TEST_P(QuicPacketCreatorTest, SerializeStreamFrameWithPadding) {
     EXPECT_CALL(framer_visitor_, OnUnauthenticatedHeader(_));
     EXPECT_CALL(framer_visitor_, OnDecryptedPacket(_, _));
     EXPECT_CALL(framer_visitor_, OnPacketHeader(_));
-    if (client_framer_.version().IsIetfQuic()) {
+    if (client_framer_.version().IsIetfQuic() &&
+        !GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
       EXPECT_CALL(framer_visitor_, OnPaddingFrame(_));
       EXPECT_CALL(framer_visitor_, OnStreamFrame(_));
     } else {
@@ -2058,7 +2107,11 @@ TEST_P(QuicPacketCreatorTest, GetCurrentLargestDatagramPayload) {
   if (version.IsIetfQuic()) {
     creator_.SetMaxDatagramFrameSize(kMaxAcceptedDatagramFrameSize);
   }
-  QuicPacketLength expected_largest_payload = 1215;
+  QuicPacketLength expected_largest_payload =
+      version.IsIetfQuic() &&
+              GetQuicReloadableFlag(quic_min_2byte_packet_number)
+          ? 1214
+          : 1215;
   EXPECT_EQ(expected_largest_payload,
             creator_.GetCurrentLargestDatagramPayload());
 
@@ -2475,7 +2528,8 @@ TEST_P(QuicPacketCreatorTest, SerializeCoalescedPacket) {
       // Verify padding is added.
       EXPECT_CALL(framer_visitor_, OnPaddingFrame(_));
     }
-    if (i == ENCRYPTION_ZERO_RTT) {
+    if (i == ENCRYPTION_ZERO_RTT &&
+        !GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
       EXPECT_CALL(framer_visitor_, OnPaddingFrame(_));
     }
     if (i != ENCRYPTION_INITIAL && i != ENCRYPTION_HANDSHAKE) {
@@ -3614,6 +3668,9 @@ TEST_F(QuicPacketCreatorMultiplePacketsTest,
     // frames, so the expected packet length differs slightly.
     expected_packet_length = 32;
   }
+  if (GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
+    expected_packet_length += 1;
+  }
   EXPECT_EQ(expected_packet_length, packets_[0].encrypted_length);
 }
 
@@ -4522,8 +4579,11 @@ TEST_F(QuicPacketCreatorMultiplePacketsTest, AddDatagramFrameSpaceChanges) {
   EXPECT_CALL(delegate_, OnSerializedPacket)
       .WillOnce([this](SerializedPacket packet) {
         SavePacket(std::move(packet));
-        creator_.UpdatePacketNumberLength(QuicPacketNumber(1),
-                                          QuicPacketCount(256));
+        creator_.UpdatePacketNumberLength(
+            QuicPacketNumber(1),
+            GetQuicReloadableFlag(quic_min_2byte_packet_number)
+                ? QuicPacketCount(65536)
+                : QuicPacketCount(256));
       });
   creator_.ConsumeData(QuicUtils::GetFirstBidirectionalStreamId(
                            framer_.transport_version(), Perspective::IS_CLIENT),
@@ -4561,9 +4621,14 @@ TEST_F(QuicPacketCreatorMultiplePacketsTest, ExtraPaddingNeeded) {
     return;
   }
   delegate_.SetCanWriteAnything();
-  // If the packet number length > 1, we won't get padding.
-  EXPECT_EQ(QuicPacketCreatorPeer::GetPacketNumberLength(&creator_),
-            PACKET_1BYTE_PACKET_NUMBER);
+  if (GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
+    EXPECT_EQ(QuicPacketCreatorPeer::GetPacketNumberLength(&creator_),
+              PACKET_2BYTE_PACKET_NUMBER);
+  } else {
+    // If the packet number length > 1, we won't get padding.
+    EXPECT_EQ(QuicPacketCreatorPeer::GetPacketNumberLength(&creator_),
+              PACKET_1BYTE_PACKET_NUMBER);
+  }
   EXPECT_CALL(delegate_, OnSerializedPacket(_))
       .WillOnce(
           Invoke(this, &QuicPacketCreatorMultiplePacketsTest::SavePacket));
@@ -4572,10 +4637,14 @@ TEST_F(QuicPacketCreatorMultiplePacketsTest, ExtraPaddingNeeded) {
                            framer_.transport_version(), Perspective::IS_CLIENT),
                        "", 0, FIN);
   creator_.Flush();
-  ASSERT_FALSE(packets_[0].nonretransmittable_frames.empty());
-  QuicFrame padding = packets_[0].nonretransmittable_frames[0];
-  // Verify stream frame expansion is excluded.
-  EXPECT_EQ(padding.padding_frame.num_padding_bytes, 1);
+  if (GetQuicReloadableFlag(quic_min_2byte_packet_number)) {
+    EXPECT_TRUE(packets_[0].nonretransmittable_frames.empty());
+  } else {
+    ASSERT_FALSE(packets_[0].nonretransmittable_frames.empty());
+    QuicFrame padding = packets_[0].nonretransmittable_frames[0];
+    // Verify stream frame expansion is excluded.
+    EXPECT_EQ(padding.padding_frame.num_padding_bytes, 1);
+  }
 }
 
 TEST_F(QuicPacketCreatorMultiplePacketsTest,
