@@ -195,7 +195,9 @@ class QUICHE_EXPORT EncapsulatedSession
     //      (and the pointer to `data` is updated) so that it can be read later.
     struct IncomingRead {
       absl::string_view data;
-      std::string storage;
+      // Heap-allocated and move-only so that `data` remains valid if
+      // IncomingRead is moved (e.g., during QuicheCircularDeque reallocation).
+      quiche::QuicheBuffer storage;
 
       size_t size() const { return data.size(); }
     };
