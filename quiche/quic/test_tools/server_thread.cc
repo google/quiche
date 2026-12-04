@@ -38,8 +38,14 @@ void ServerThread::Initialize() {
     return;
   }
 
-  absl::WriterMutexLock lock(port_lock_);
-  port_ = server_->port();
+  {
+    absl::WriterMutexLock lock(port_lock_);
+    port_ = server_->port();
+  }
+  {
+    absl::MutexLock lock(event_loop_lock_);
+    event_loop_ = server_->event_loop();
+  }
 
   initialized_ = true;
 }
@@ -59,6 +65,10 @@ void ServerThread::Run() {
     MaybeNotifyOfHandshakeConfirmation();
   }
 
+  {
+    absl::MutexLock lock(event_loop_lock_);
+    event_loop_ = nullptr;
+  }
   server_->Shutdown();
 }
 
@@ -69,9 +79,19 @@ int ServerThread::GetPort() {
 }
 
 void ServerThread::Schedule(quiche::SingleUseCallback<void()> action) {
+  ScheduleInternal(std::move(action), /*wake_up=*/true);
+}
+
+void ServerThread::ScheduleInternal(quiche::SingleUseCallback<void()> action,
+                                    bool wake_up) {
   QUICHE_DCHECK(!quit_.HasBeenNotified());
-  absl::WriterMutexLock lock(scheduled_actions_lock_);
-  scheduled_actions_.push_back(std::move(action));
+  {
+    absl::WriterMutexLock lock(scheduled_actions_lock_);
+    scheduled_actions_.push_back(std::move(action));
+  }
+  if (wake_up) {
+    WakeUp();
+  }
 }
 
 void ServerThread::ScheduleAndWaitForCompletion(
@@ -92,13 +112,19 @@ bool ServerThread::WaitUntil(
     quiche::UnretainedCallback<bool()> termination_predicate,
     QuicTime::Delta timeout) {
   const QuicTime deadline = clock_->Now() + timeout;
+  bool wake_up = true;
   while (clock_->Now() < deadline) {
     absl::Notification done_checking;
     bool should_terminate = false;
-    Schedule([&] {
-      should_terminate = termination_predicate();
-      done_checking.Notify();
-    });
+    ScheduleInternal(
+        [&] {
+          should_terminate = termination_predicate();
+          done_checking.Notify();
+        },
+        wake_up);
+    // Avoid busy-spinning the event loop if the predicate is waiting on a
+    // future I/O event or timer.
+    wake_up = false;
     done_checking.WaitForNotification();
     if (should_terminate) {
       return true;
@@ -110,6 +136,7 @@ bool ServerThread::WaitUntil(
 void ServerThread::Pause() {
   QUICHE_DCHECK(!pause_.HasBeenNotified());
   pause_.Notify();
+  WakeUp();
   paused_.WaitForNotification();
 }
 
@@ -125,6 +152,14 @@ void ServerThread::Quit() {
   }
   if (!quit_.HasBeenNotified()) {
     quit_.Notify();
+  }
+  WakeUp();
+}
+
+void ServerThread::WakeUp() {
+  absl::MutexLock lock(event_loop_lock_);
+  if (event_loop_ != nullptr && event_loop_->SupportsWakeUp()) {
+    event_loop_->WakeUp();
   }
 }
 

@@ -10,6 +10,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "quiche/quic/core/io/quic_event_loop.h"
 #include "quiche/quic/core/quic_config.h"
 #include "quiche/quic/platform/api/quic_socket_address.h"
 #include "quiche/quic/platform/api/quic_thread.h"
@@ -73,6 +74,8 @@ class ServerThread : public QuicThread {
   int GetPort();
 
  private:
+  void ScheduleInternal(quiche::SingleUseCallback<void()> action, bool wake_up);
+  void WakeUp();
   void MaybeNotifyOfHandshakeConfirmation();
   void ExecuteScheduledActions();
 
@@ -84,6 +87,8 @@ class ServerThread : public QuicThread {
   absl::Notification quit_;    // Notified when the server should quit.
 
   std::unique_ptr<QuicServer> server_;
+  absl::Mutex event_loop_lock_;
+  QuicEventLoop* event_loop_ ABSL_GUARDED_BY(event_loop_lock_) = nullptr;
   QuicClock* clock_;
   QuicSocketAddress address_;
   mutable absl::Mutex port_lock_;
