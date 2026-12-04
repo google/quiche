@@ -642,6 +642,11 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
     QUIC_RELOADABLE_FLAG_COUNT(quic_bundle_crypto_with_other_frames);
     packet_creator_.set_bundle_crypto_with_other_frames(true);
   }
+  if (perspective_ == Perspective::IS_CLIENT && version().IsIetfQuic() &&
+      (config.HasClientRequestedIndependentOption(kC1RP, perspective_) ||
+       config.HasClientSentConnectionOption(kC1RP, perspective_))) {
+    coalesce_one_rtt_ping_with_handshake_ = true;
+  }
 
   if (config.HasClientRequestedIndependentOption(kINVC, perspective_)) {
     send_connection_close_for_invalid_version_ = true;
@@ -6467,10 +6472,18 @@ void QuicConnection::MaybeCoalescePacketOfHigherSpace() {
     const EncryptionLevel coalesced_level =
         retransmission_level == ENCRYPTION_INITIAL ? ENCRYPTION_HANDSHAKE
                                                    : ENCRYPTION_FORWARD_SECURE;
+    // With C1RP, a client HANDSHAKE PTO probe (a HANDSHAKE PING sent with
+    // NOT_RETRANSMISSION after ClientFinished has been acknowledged) is treated
+    // like a HANDSHAKE retransmission, so 1-RTT data or a 1-RTT PING is
+    // coalesced with it to elicit handshake confirmation.
+    const bool is_c1rp_handshake_pto_probe =
+        coalesce_one_rtt_ping_with_handshake_ && in_probe_time_out_ &&
+        retransmission_level == ENCRYPTION_HANDSHAKE;
     if (coalesced_packet_.ContainsPacketOfEncryptionLevel(
             retransmission_level) &&
-        coalesced_packet_.TransmissionTypeOfPacket(retransmission_level) !=
-            NOT_RETRANSMISSION &&
+        (coalesced_packet_.TransmissionTypeOfPacket(retransmission_level) !=
+             NOT_RETRANSMISSION ||
+         is_c1rp_handshake_pto_probe) &&
         framer_.HasEncrypterOfEncryptionLevel(coalesced_level) &&
         !coalesced_packet_.ContainsPacketOfEncryptionLevel(coalesced_level)) {
       QUIC_DVLOG(1) << ENDPOINT
@@ -6479,9 +6492,38 @@ void QuicConnection::MaybeCoalescePacketOfHigherSpace() {
       fill_coalesced_packet_ = true;
       sent_packet_manager_.RetransmitDataOfSpaceIfAny(
           QuicUtils::GetPacketNumberSpace(coalesced_level));
+      if (coalesce_one_rtt_ping_with_handshake_ &&
+          coalesced_level == ENCRYPTION_FORWARD_SECURE) {
+        MaybeCoalesceOneRttPing();
+      }
       fill_coalesced_packet_ = false;
     }
   }
+}
+
+void QuicConnection::MaybeCoalesceOneRttPing() {
+  // Skip if 1-RTT data was already coalesced, or if packet_creator_ has pending
+  // frames other than a 1-RTT ACK that the PING can be bundled with.
+  if (!connected_ ||
+      coalesced_packet_.ContainsPacketOfEncryptionLevel(
+          ENCRYPTION_FORWARD_SECURE) ||
+      packet_creator_.HasPendingRetransmittableFrames()) {
+    return;
+  }
+  if (packet_creator_.HasPendingFrames() &&
+      packet_creator_.encryption_level() != ENCRYPTION_FORWARD_SECURE) {
+    return;
+  }
+  ScopedEncryptionLevelContext context(this, ENCRYPTION_FORWARD_SECURE);
+  if (!packet_creator_.HasSoftMaxPacketLength() ||
+      packet_creator_.BytesFree() <
+          QuicPacketCreator::MinPlaintextPacketSize(
+              version(), PACKET_1BYTE_PACKET_NUMBER)) {
+    return;
+  }
+  QUIC_DVLOG(1) << ENDPOINT << "Coalescing 1-RTT PING";
+  SetTransmissionType(NOT_RETRANSMISSION);
+  SendControlFrame(QuicFrame(QuicPingFrame()));
 }
 
 void QuicConnection::MaybeCoalescePingOfLowerSpace() {

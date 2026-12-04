@@ -533,6 +533,7 @@ DEFINE_STATIC_QUIC_TAG(CPLP);  // Coalesce PING with last packet.
 DEFINE_STATIC_QUIC_TAG(PHSR);  // Prioritize handshake over stream
                                // retransmissions.
 DEFINE_STATIC_QUIC_TAG(BCWF);  // Bundle CRYPTO with other frames.
+DEFINE_STATIC_QUIC_TAG(C1RP);  // Coalesce 1-RTT PING with HANDSHAKE retransmit.
 
 // Stats collection tags
 DEFINE_STATIC_QUIC_TAG(EPID);  // Endpoint identifier.

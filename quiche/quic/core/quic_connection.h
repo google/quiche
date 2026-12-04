@@ -2069,6 +2069,12 @@ class QUICHE_EXPORT QuicConnection
   // coalesced packet.
   void MaybeCoalescePingOfLowerSpace();
 
+  // Tries to coalesce a 1-RTT PING with a HANDSHAKE retransmission or PTO probe
+  // when no 1-RTT packet is already coalesced, so the peer responds with a
+  // 1-RTT ACK even if it has already discarded its HANDSHAKE keys. Only called
+  // when the C1RP connection option is enabled.
+  void MaybeCoalesceOneRttPing();
+
   // Serialize and send coalesced_packet. Returns false if serialization fails
   // or the write causes errors, otherwise, returns true.
   bool FlushCoalescedPacket();
@@ -2680,6 +2686,9 @@ class QUICHE_EXPORT QuicConnection
   // so CanWrite() keeps suppressing mid-packet writes across coalesced or
   // replayed 1-RTT packets after HANDSHAKE keys are discarded.
   bool had_handshake_keys_in_udp_packet_ : 1 = false;
+  // If true, coalesces a 1-RTT PING with HANDSHAKE retransmissions and PTO
+  // probes. Set by the client-only C1RP connection option.
+  bool coalesce_one_rtt_ping_with_handshake_ : 1 = false;
 };
 
 }  // namespace quic
