@@ -24,31 +24,8 @@
 
 namespace quic {
 
-namespace {
-
-// Writes the |size| least significant bytes from |in| to |out| in host byte
-// order. Returns false if |out| does not have enough space.
-bool WriteUint128(const absl::uint128 in, uint8_t size, QuicDataWriter &out) {
-  if (out.remaining() < size) {
-    QUIC_BUG(quic_bug_435375038_05)
-        << "Call to WriteUint128() does not have enough space in |out|";
-    return false;
-  }
-  uint64_t num64 = absl::Uint128Low64(in);
-  if (size <= sizeof(num64)) {
-    out.WriteBytes(&num64, size);
-  } else {
-    out.WriteBytes(&num64, sizeof(num64));
-    num64 = absl::Uint128High64(in);
-    out.WriteBytes(&num64, size - sizeof(num64));
-  }
-  return true;
-}
-
-}  // namespace
-
 std::optional<LoadBalancerEncoder> LoadBalancerEncoder::Create(
-    QuicRandom &random, LoadBalancerEncoderVisitorInterface *const visitor,
+    QuicRandom& random, LoadBalancerEncoderVisitorInterface* const visitor,
     const bool len_self_encoded, const uint8_t unroutable_connection_id_len) {
   if (unroutable_connection_id_len == 0 ||
       unroutable_connection_id_len >
@@ -62,7 +39,7 @@ std::optional<LoadBalancerEncoder> LoadBalancerEncoder::Create(
                              unroutable_connection_id_len);
 }
 
-bool LoadBalancerEncoder::UpdateConfig(const LoadBalancerConfig &config,
+bool LoadBalancerEncoder::UpdateConfig(const LoadBalancerConfig& config,
                                        const LoadBalancerServerId server_id) {
   if (config_.has_value() && config_->config_id() == config.config_id()) {
     QUIC_BUG(quic_bug_435375038_02)
@@ -130,18 +107,21 @@ QuicConnectionId LoadBalancerEncoder::GenerateConnectionId() {
   if (len_self_encoded_) {
     first_byte = shifted_config_id | (length - 1);
   } else {
-    random_.RandBytes(static_cast<void *>(&first_byte), 1);
+    random_.RandBytes(static_cast<void*>(&first_byte), 1);
     first_byte = shifted_config_id | (first_byte & kLoadBalancerLengthMask);
   }
   if (!config_.has_value()) {
     return MakeUnroutableConnectionId(first_byte);
   }
   uint8_t result[kQuicMaxConnectionIdWithLengthPrefixLength];
-  QuicDataWriter writer(length, reinterpret_cast<char *>(result),
-                        quiche::HOST_BYTE_ORDER);
+  QuicDataWriter writer(length, reinterpret_cast<char*>(result),
+                        quiche::NETWORK_BYTE_ORDER);
   writer.WriteUInt8(first_byte);
   writer.WriteBytes(server_id_->data().data(), server_id_->length());
-  if (!WriteUint128(next_nonce_, config_->nonce_len(), writer)) {
+  if (!writer.WriteBytesToUInt128(config_->nonce_len(), next_nonce_)) {
+    QUIC_BUG(quic_bug_435375038_05)
+        << "Call to WriteBytesToUInt128() does not have enough space in "
+           "|writer|";
     return QuicConnectionId();
   }
   if (!config_->IsEncrypted()) {
@@ -150,25 +130,25 @@ QuicConnectionId LoadBalancerEncoder::GenerateConnectionId() {
     // connection IDs as being sequential and likely from the same connection,
     // not just the same server.
     absl::uint128 nonce_hash = QuicUtils::FNV1a_128_Hash(absl::string_view(
-        reinterpret_cast<char *>(result), config_->total_len()));
+        reinterpret_cast<char*>(result), config_->total_len()));
     const uint64_t lo = absl::Uint128Low64(nonce_hash);
     if (config_->nonce_len() <= sizeof(uint64_t)) {
       memcpy(&result[1 + config_->server_id_len()], &lo, config_->nonce_len());
-      return QuicConnectionId(reinterpret_cast<char *>(result),
+      return QuicConnectionId(reinterpret_cast<char*>(result),
                               config_->total_len());
     }
     memcpy(&result[1 + config_->server_id_len()], &lo, sizeof(uint64_t));
     const uint64_t hi = absl::Uint128High64(nonce_hash);
     memcpy(&result[1 + config_->server_id_len() + sizeof(uint64_t)], &hi,
            config_->nonce_len() - sizeof(uint64_t));
-    return QuicConnectionId(reinterpret_cast<char *>(result),
+    return QuicConnectionId(reinterpret_cast<char*>(result),
                             config_->total_len());
   }
   if (config_->plaintext_len() == kLoadBalancerBlockSize) {
     if (!config_->BlockEncrypt(&result[1], &result[1])) {
       return QuicConnectionId();
     }
-    return (QuicConnectionId(reinterpret_cast<char *>(result),
+    return (QuicConnectionId(reinterpret_cast<char*>(result),
                              config_->total_len()));
   }
   return config_->FourPassEncrypt(
@@ -176,14 +156,14 @@ QuicConnectionId LoadBalancerEncoder::GenerateConnectionId() {
 }
 
 std::optional<QuicConnectionId> LoadBalancerEncoder::GenerateNextConnectionId(
-    [[maybe_unused]] const QuicConnectionId &original) {
+    [[maybe_unused]] const QuicConnectionId& original) {
   // Do not allow new connection IDs if linkable.
   return (IsEncoding() && !IsEncrypted()) ? std::optional<QuicConnectionId>()
                                           : GenerateConnectionId();
 }
 
 std::optional<QuicConnectionId> LoadBalancerEncoder::MaybeReplaceConnectionId(
-    const QuicConnectionId &original, const ParsedQuicVersion &version) {
+    const QuicConnectionId& original, const ParsedQuicVersion& version) {
   // Pre-IETF versions of QUIC can respond poorly to new connection IDs issued
   // during the handshake.
   uint8_t needed_length = config_.has_value()

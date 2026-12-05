@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "absl/base/macros.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "quiche/common/platform/api/quiche_test.h"
@@ -237,6 +238,58 @@ TEST_P(QuicheDataWriterTest, Write64BitUnsignedIntegers) {
   QuicheDataReader reader2(buffer64, 8, GetParam().endianness);
   reader2.ReadUInt64(&read_number64);
   EXPECT_EQ(in_memory64, read_number64);
+}
+
+TEST_P(QuicheDataWriterTest, Write128BitUnsignedIntegers) {
+  const absl::uint128 in_memory128 =
+      absl::MakeUint128(0x0102030405060708, 0x090a0b0c0d0e0f10);
+  unsigned char little_endian128[] = {
+      0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09,
+      0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+  };
+  unsigned char big_endian128[] = {
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+      0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+  };
+  for (size_t num_bytes = 0; num_bytes <= 16; ++num_bytes) {
+    SCOPED_TRACE(absl::StrCat("num_bytes=", num_bytes));
+    char buffer128[16] = {};
+    QuicheDataWriter writer(num_bytes, buffer128, GetParam().endianness);
+    EXPECT_TRUE(writer.WriteBytesToUInt128(num_bytes, in_memory128));
+    EXPECT_EQ(writer.length(), num_bytes);
+    const char* expected = GetParam().endianness == quiche::NETWORK_BYTE_ORDER
+                               ? AsChars(big_endian128) + (16 - num_bytes)
+                               : AsChars(little_endian128);
+    test::CompareCharArraysWithHexError("uint128", buffer128, num_bytes,
+                                        expected, num_bytes);
+  }
+}
+
+TEST_P(QuicheDataWriterTest, WriteBytesToUInt128Failures) {
+  const absl::uint128 value =
+      absl::MakeUint128(0x0102030405060708, 0x090a0b0c0d0e0f10);
+  char buffer[20] = {};
+
+  // Reject num_bytes > sizeof(absl::uint128).
+  {
+    QuicheDataWriter writer(sizeof(buffer), buffer, GetParam().endianness);
+    EXPECT_FALSE(writer.WriteBytesToUInt128(17, value));
+    EXPECT_EQ(writer.length(), 0u);
+  }
+
+  // Reject insufficient buffer space without partially writing high/low halves.
+  {
+    QuicheDataWriter writer(10, buffer, GetParam().endianness);
+    EXPECT_FALSE(writer.WriteBytesToUInt128(12, value));
+    EXPECT_EQ(writer.length(), 0u);
+  }
+
+  // Reject insufficient buffer space for <= 8 bytes.
+  {
+    QuicheDataWriter writer(3, buffer, GetParam().endianness);
+    EXPECT_FALSE(writer.WriteBytesToUInt128(4, value));
+    EXPECT_EQ(writer.length(), 0u);
+  }
 }
 
 TEST_P(QuicheDataWriterTest, WriteIntegers) {

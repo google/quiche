@@ -83,9 +83,9 @@ class TestRandom : public QuicRandom {
     return value;
   }
 
-  void RandBytes(void *data, size_t len) override {
+  void RandBytes(void* data, size_t len) override {
     size_t written = 0;
-    uint8_t *ptr = static_cast<uint8_t *>(data);
+    uint8_t* ptr = static_cast<uint8_t*>(data);
     while (written < len) {
       uint64_t result = RandUint64();
       size_t to_write = (len - written > sizeof(uint64_t)) ? sizeof(uint64_t)
@@ -95,7 +95,7 @@ class TestRandom : public QuicRandom {
     }
   }
 
-  void InsecureRandBytes(void *data, size_t len) override {
+  void InsecureRandBytes(void* data, size_t len) override {
     RandBytes(data, len);
   }
 
@@ -125,8 +125,11 @@ LoadBalancerServerId MakeServerId(const uint8_t array[], const uint8_t length) {
 constexpr char kRawKey[] = {0x8f, 0x95, 0xf0, 0x92, 0x45, 0x76, 0x5f, 0x80,
                             0x25, 0x69, 0x34, 0xe5, 0x0c, 0x66, 0x20, 0x7f};
 constexpr absl::string_view kKey(kRawKey, kLoadBalancerKeyLen);
-constexpr uint64_t kNonceLow = 0xe5d1c048bf0d08ee;
 constexpr uint64_t kNonceHigh = 0x9321e7e34dde525d;
+// Test vector nonce bytes in network byte order (from Appendix B.2 of
+// draft-ietf-quic-load-balancers).
+constexpr absl::uint128 kTestVectorNonce =
+    absl::MakeUint128(0xee080dbf48c0d1e5, 0x5d52de4de3e72193);
 constexpr uint8_t kServerId[] = {0xed, 0x79, 0x3a, 0x51, 0xd4, 0x9b, 0x8f, 0x5f,
                                  0xab, 0x65, 0xba, 0x04, 0xc3, 0x33, 0x0a};
 
@@ -187,8 +190,11 @@ TEST_F(LoadBalancerEncoderTest, UnencryptedConnectionIdTestVectors) {
           MakeServerId(kServerId, 8),
       },
   };
-  for (const auto &test : test_vectors) {
-    random_.AddNextValues(kNonceHigh, kNonceLow);
+  for (const LoadBalancerEncoderTestCase& test : test_vectors) {
+    absl::uint128 nonce =
+        kTestVectorNonce >> ((16 - test.config.nonce_len()) * 8);
+    random_.AddNextValues(absl::Uint128High64(nonce),
+                          absl::Uint128Low64(nonce));
     auto encoder = LoadBalancerEncoder::Create(random_, nullptr, true, 8);
     EXPECT_TRUE(encoder->UpdateConfig(test.config, test.server_id));
     EXPECT_EQ(encoder->GenerateConnectionId(), test.connection_id);
@@ -208,7 +214,7 @@ TEST_F(LoadBalancerEncoderTest, FollowSpecExample) {
       0xfd, 0xf7, 0x26, 0xa9, 0x89, 0x3e, 0xc0, 0x5c,
       0x06, 0x32, 0xd3, 0x95, 0x66, 0x80, 0xba, 0xf0,
   };
-  random_.AddNextValues(0, 0x75c2699c);
+  random_.AddNextValues(0, 0x9c69c275);
   auto encoder = LoadBalancerEncoder::Create(random_, nullptr, true, 8);
   ASSERT_TRUE(encoder.has_value());
   auto config = LoadBalancerConfig::Create(config_id, server_id_len, nonce_len,
@@ -257,10 +263,13 @@ TEST_F(LoadBalancerEncoderTest, EncoderTestVectors) {
           MakeServerId(kServerId, 9),
       },
   };
-  for (const auto &test : test_vectors) {
+  for (const auto& test : test_vectors) {
     auto encoder = LoadBalancerEncoder::Create(random_, nullptr, true, 8);
     ASSERT_TRUE(encoder.has_value());
-    random_.AddNextValues(kNonceHigh, kNonceLow);
+    absl::uint128 nonce =
+        kTestVectorNonce >> ((16 - test.config.nonce_len()) * 8);
+    random_.AddNextValues(absl::Uint128High64(nonce),
+                          absl::Uint128Low64(nonce));
     EXPECT_TRUE(encoder->UpdateConfig(test.config, test.server_id));
     EXPECT_EQ(encoder->GenerateConnectionId(), test.connection_id);
   }
@@ -280,7 +289,7 @@ TEST_F(LoadBalancerEncoderTest, RunOutOfNonces) {
   EXPECT_EQ(LoadBalancerEncoderPeer::GetOffsetFromSeed(*encoder),
             UINT32_MAX - 1);
   EXPECT_EQ(encoder->GenerateConnectionId(),
-            QuicConnectionId({0x07, 0x60, 0xa7, 0x5a, 0xea, 0x67, 0x6a, 0xd6}));
+            QuicConnectionId({0x07, 0x24, 0x06, 0xf1, 0x43, 0xdf, 0x6b, 0x1c}));
   EXPECT_EQ(LoadBalancerEncoderPeer::GetOffsetFromSeed(*encoder), UINT32_MAX);
   encoder->GenerateConnectionId();
   EXPECT_EQ(encoder->IsEncoding(), false);
@@ -465,6 +474,28 @@ TEST_F(LoadBalancerEncoderTest, NonceIs16Bytes) {
                                              ParsedQuicVersion::RFCv1())
                   .has_value());
   EXPECT_EQ(encoder->IsEncoding(), true);
+}
+
+TEST_F(LoadBalancerEncoderTest, NonceIncrementsInNetworkByteOrder) {
+  const uint8_t raw_server_id[] = {0x31, 0x44, 0x1a};
+  const char raw_key[] = {
+      0xfd, 0xf7, 0x26, 0xa9, 0x89, 0x3e, 0xc0, 0x5c,
+      0x06, 0x32, 0xd3, 0x95, 0x66, 0x80, 0xba, 0xf0,
+  };
+  auto config =
+      LoadBalancerConfig::Create(0, 3, 4, absl::string_view(raw_key, 16));
+  ASSERT_TRUE(config.has_value());
+  // Start one below the spec example nonce 0x9c69c275.
+  random_.AddNextValues(0, 0x9c69c274);
+  auto encoder = LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(
+      encoder->UpdateConfig(*config, LoadBalancerServerId(raw_server_id)));
+  // First CID uses 0x9c69c274; second CID increments the least significant byte
+  // to 0x9c69c275 and matches the spec example output.
+  encoder->GenerateConnectionId();
+  EXPECT_EQ(encoder->GenerateConnectionId(),
+            QuicConnectionId({0x07, 0x67, 0x94, 0x7d, 0x29, 0xbe, 0x05, 0x4a}));
 }
 
 }  // namespace

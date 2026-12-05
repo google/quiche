@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 
+#include "absl/numeric/int128.h"
 #include "absl/strings/string_view.h"
 #include "quiche/common/platform/api/quiche_export.h"
 #include "quiche/common/platform/api/quiche_logging.h"
@@ -67,6 +68,10 @@ class QUICHE_EXPORT QuicheDataWriter {
   // Writes least significant |num_bytes| of a 64-bit unsigned integer in the
   // correct byte order.
   bool WriteBytesToUInt64(size_t num_bytes, uint64_t value);
+
+  // Writes least significant |num_bytes| of a 128-bit unsigned integer in the
+  // correct byte order.
+  bool WriteBytesToUInt128(size_t num_bytes, absl::uint128 value);
 
   bool WriteStringPiece(absl::string_view val);
   bool WriteStringPiece16(absl::string_view val);

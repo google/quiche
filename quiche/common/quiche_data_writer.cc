@@ -5,10 +5,12 @@
 #include "quiche/common/quiche_data_writer.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
 
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "quiche/common/moq_varint.h"
@@ -64,6 +66,25 @@ bool QuicheDataWriter::WriteBytesToUInt64(size_t num_bytes, uint64_t value) {
   value = quiche::QuicheEndian::HostToNet64(value);
   return WriteBytes(reinterpret_cast<char*>(&value) + sizeof(value) - num_bytes,
                     num_bytes);
+}
+
+bool QuicheDataWriter::WriteBytesToUInt128(size_t num_bytes,
+                                           absl::uint128 value) {
+  if (num_bytes > sizeof(value) || length_ > capacity_ ||
+      remaining() < num_bytes) {
+    return false;
+  }
+  const uint64_t lo = absl::Uint128Low64(value);
+  if (num_bytes <= sizeof(uint64_t)) {
+    return WriteBytesToUInt64(num_bytes, lo);
+  }
+  const uint64_t hi = absl::Uint128High64(value);
+  if (endianness_ == quiche::HOST_BYTE_ORDER) {
+    return WriteUInt64(lo) &&
+           WriteBytesToUInt64(num_bytes - sizeof(uint64_t), hi);
+  }
+  return WriteBytesToUInt64(num_bytes - sizeof(uint64_t), hi) &&
+         WriteUInt64(lo);
 }
 
 bool QuicheDataWriter::WriteStringPiece16(absl::string_view val) {
