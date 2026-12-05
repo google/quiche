@@ -68,6 +68,9 @@ inline constexpr QuicByteCount kMaxSegmentSize = kDefaultTCPMSS;
 // The minimum size of a packet which can elicit a version negotiation packet,
 // as per section 8.1 of the QUIC spec.
 inline constexpr QuicByteCount kMinPacketSizeForVersionNegotiation = 1200;
+// Minimal INITIAL packet length sent by clients is 1200, per RFC 9000
+// Section 14.1.
+inline constexpr QuicPacketLength kMinClientInitialPacketLength = 1200;
 
 // We match SPDY's use of 32 (since we'd compete with SPDY).
 inline constexpr QuicPacketCount kInitialCongestionWindow = 32;

@@ -6289,31 +6289,30 @@ void QuicConnection::SendAllPendingAcks() {
   if (!earliest_ack_timeout.IsInitialized()) {
     return;
   }
-  for (int8_t i = INITIAL_DATA; i <= APPLICATION_DATA; ++i) {
-    const QuicTime ack_timeout = uber_received_packet_manager_.GetAckTimeout(
-        static_cast<PacketNumberSpace>(i));
+  const QuicTime now = clock_->ApproximateNow();
+  for (PacketNumberSpace space :
+       {INITIAL_DATA, HANDSHAKE_DATA, APPLICATION_DATA}) {
+    const QuicTime ack_timeout =
+        uber_received_packet_manager_.GetAckTimeout(space);
     if (!ack_timeout.IsInitialized()) {
       continue;
     }
-    if (!framer_.HasAnEncrypterForSpace(static_cast<PacketNumberSpace>(i))) {
+    if (!framer_.HasAnEncrypterForSpace(space)) {
       // The key has been dropped.
       continue;
     }
-    if (ack_timeout > clock_->ApproximateNow() &&
-        ack_timeout > earliest_ack_timeout) {
+    if (ack_timeout > now && ack_timeout > earliest_ack_timeout) {
       // Always send the earliest ACK to make forward progress in case alarm
       // fires early.
       continue;
     }
     QUIC_DVLOG(1) << ENDPOINT << "Sending ACK of packet number space "
-                  << PacketNumberSpaceToString(
-                         static_cast<PacketNumberSpace>(i));
+                  << PacketNumberSpaceToString(space);
     ScopedEncryptionLevelContext context(
-        this, QuicUtils::GetEncryptionLevelToSendAckofSpace(
-                  static_cast<PacketNumberSpace>(i)));
+        this, QuicUtils::GetEncryptionLevelToSendAckofSpace(space));
     QuicFrames frames;
-    frames.push_back(uber_received_packet_manager_.GetUpdatedAckFrame(
-        static_cast<PacketNumberSpace>(i), clock_->ApproximateNow()));
+    frames.push_back(
+        uber_received_packet_manager_.GetUpdatedAckFrame(space, now));
     const bool flushed = packet_creator_.FlushAckFrame(frames);
     // Consider reset ack states even when flush is not successful.
     if (!flushed) {
@@ -6325,7 +6324,7 @@ void QuicConnection::SendAllPendingAcks() {
                       !IsMissingDestinationConnectionID())
           << "Writer not blocked and not throttled by amplification factor, "
              "but ACK not flushed for packet space:"
-          << PacketNumberSpaceToString(static_cast<PacketNumberSpace>(i))
+          << PacketNumberSpaceToString(space)
           << ", fill_coalesced_packet: " << fill_coalesced_packet_
           << ", blocked_by_no_connection_id: "
           << (peer_issued_cid_manager_ != nullptr &&

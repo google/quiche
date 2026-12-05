@@ -82,9 +82,6 @@ using EnqueuePacketResult = QuicBufferedPacketStore::EnqueuePacketResult;
 
 namespace {
 
-// Minimal INITIAL packet length sent by clients is 1200.
-const QuicPacketLength kMinClientInitialPacketLength = 1200;
-
 // Returns true if quic_defer_ack_only_packets_for_queued_packets is enabled and
 // the client sent the SDAO connection option in |transport_params|.
 bool ShouldDeferAckOnlyPackets(const ParsedQuicVersion& version,
