@@ -26,6 +26,7 @@
 
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "quiche/http2/core/spdy_alt_svc_wire_format.h"
 #include "quiche/http2/core/spdy_bitmasks.h"
 #include "quiche/common/http/http_header_block.h"
@@ -868,12 +869,38 @@ class QUICHE_EXPORT SpdyFrameWithHeaderBlockIR : public SpdyFrameWithFinIR {
 
   const quiche::HttpHeaderBlock& header_block() const { return header_block_; }
   void set_header_block(quiche::HttpHeaderBlock header_block) {
+    QUICHE_DCHECK(!has_header_list_);
     // Deep copy.
     header_block_ = std::move(header_block);
   }
   void SetHeader(absl::string_view name, absl::string_view value) {
+    QUICHE_DCHECK(!has_header_list_);
     header_block_[name] = value;
   }
+
+  // A frame can carry its header fields as an ordered list instead of a
+  // quiche::HttpHeaderBlock. The list is cheaper to build for a frame that is
+  // only serialized: it is one copy of the names and values, with no hashing
+  // and no merging of repeated names. When the frame is serialized, the
+  // pseudo-headers are encoded first, then the other fields in list order, and
+  // repeated names are encoded as separate fields. A frame uses either the list
+  // or header_block(), not both.
+  using HeaderField = std::pair<absl::string_view, absl::string_view>;
+
+  // Starts the header list, with room for `count` fields totalling `bytes`
+  // bytes of names and values. Call once, then AddToHeaderList() for each
+  // field.
+  void ReserveHeaderList(size_t count, size_t bytes);
+  // Copies one field to the end of the header list. The names and values added
+  // must fit in the bytes reserved by ReserveHeaderList().
+  void AddToHeaderList(absl::string_view name, absl::string_view value);
+  bool has_header_list() const { return has_header_list_; }
+  absl::Span<const HeaderField> header_list() const { return header_list_; }
+
+  // The number of header fields and the bytes of their names and values, from
+  // the header list if the frame has one, or from header_block() otherwise.
+  size_t HeaderFieldCount() const;
+  size_t HeaderFieldBytes() const;
 
  protected:
   SpdyFrameWithHeaderBlockIR(SpdyStreamId stream_id,
@@ -884,6 +911,13 @@ class QUICHE_EXPORT SpdyFrameWithHeaderBlockIR : public SpdyFrameWithFinIR {
 
  private:
   quiche::HttpHeaderBlock header_block_;
+  // Holds the names and values that `header_list_` points to. It is allocated
+  // once, by ReserveHeaderList(), so the views stay valid.
+  std::unique_ptr<char[]> header_list_storage_;
+  size_t header_list_capacity_ = 0;
+  size_t header_list_used_ = 0;
+  std::vector<HeaderField> header_list_;
+  bool has_header_list_ = false;
 };
 
 class QUICHE_EXPORT SpdyDataIR : public SpdyFrameWithFinIR {
