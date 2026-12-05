@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -308,11 +309,100 @@ int SpdyFrameIR::flow_control_window_consumed() const { return 0; }
 
 bool SpdyFrameWithFinIR::fin() const { return fin_; }
 
+SpdyFrameWithHeaderBlockIR::SpdyFrameWithHeaderBlockIR(SpdyStreamId stream_id)
+    : SpdyFrameWithFinIR(stream_id) {}
+
 SpdyFrameWithHeaderBlockIR::SpdyFrameWithHeaderBlockIR(
     SpdyStreamId stream_id, quiche::HttpHeaderBlock header_block)
     : SpdyFrameWithFinIR(stream_id), header_block_(std::move(header_block)) {}
 
 SpdyFrameWithHeaderBlockIR::~SpdyFrameWithHeaderBlockIR() = default;
+
+// static
+const quiche::HttpHeaderBlock& SpdyFrameWithHeaderBlockIR::EmptyHeaderBlock() {
+  static const quiche::HttpHeaderBlock* const kEmpty =
+      new quiche::HttpHeaderBlock();
+  return *kEmpty;
+}
+
+void SpdyFrameWithHeaderBlockIR::set_header_block(
+    quiche::HttpHeaderBlock header_block) {
+  if (has_header_list_) {
+    QUICHE_BUG(spdy_header_block_with_header_list)
+        << "Cannot set a header block on a frame with a header list";
+    return;
+  }
+  header_block_ = std::move(header_block);
+}
+
+void SpdyFrameWithHeaderBlockIR::SetHeader(absl::string_view name,
+                                           absl::string_view value) {
+  if (has_header_list_) {
+    QUICHE_BUG(spdy_header_with_header_list)
+        << "Cannot set a header on a frame with a header list";
+    return;
+  }
+  if (!header_block_.has_value()) {
+    header_block_.emplace();
+  }
+  (*header_block_)[name] = value;
+}
+
+void SpdyFrameWithHeaderBlockIR::ReserveHeaderList(size_t count, size_t bytes) {
+  if (has_header_list_) {
+    QUICHE_BUG(spdy_header_list_reserved_twice)
+        << "The header list was already reserved";
+    return;
+  }
+  if (!header_block().empty()) {
+    QUICHE_BUG(spdy_header_list_with_header_block)
+        << "Cannot add a header list to a frame with a header block";
+    return;
+  }
+  has_header_list_ = true;
+  header_list_.reserve(count);
+  if (bytes > 0) {
+    // Not value-initialized: AddToHeaderList() writes every byte used.
+    header_list_storage_ = std::unique_ptr<char[]>(new char[bytes]);
+  }
+  header_list_capacity_ = bytes;
+}
+
+void SpdyFrameWithHeaderBlockIR::AddToHeaderList(absl::string_view name,
+                                                 absl::string_view value) {
+  if (!has_header_list_) {
+    QUICHE_BUG(spdy_header_list_not_reserved)
+        << "AddToHeaderList() called before ReserveHeaderList()";
+    return;
+  }
+  if (name.size() + value.size() > header_list_capacity_ - header_list_used_) {
+    QUICHE_BUG(spdy_header_list_overflow)
+        << "Header field does not fit in the reserved header list: "
+        << name.size() + value.size() << " bytes, "
+        << header_list_capacity_ - header_list_used_ << " left";
+    return;
+  }
+  char* const name_ptr = header_list_storage_.get() + header_list_used_;
+  if (!name.empty()) {
+    memcpy(name_ptr, name.data(), name.size());
+  }
+  header_list_used_ += name.size();
+  char* const value_ptr = header_list_storage_.get() + header_list_used_;
+  if (!value.empty()) {
+    memcpy(value_ptr, value.data(), value.size());
+  }
+  header_list_used_ += value.size();
+  header_list_.emplace_back(absl::string_view(name_ptr, name.size()),
+                            absl::string_view(value_ptr, value.size()));
+}
+
+size_t SpdyFrameWithHeaderBlockIR::HeaderFieldCount() const {
+  return has_header_list_ ? header_list_.size() : header_block().size();
+}
+
+size_t SpdyFrameWithHeaderBlockIR::HeaderFieldBytes() const {
+  return has_header_list_ ? header_list_used_ : header_block().TotalBytesUsed();
+}
 
 SpdyDataIR::SpdyDataIR(SpdyStreamId stream_id, std::string data)
     : SpdyFrameWithFinIR(stream_id),
@@ -463,8 +553,7 @@ size_t SpdyHeadersIR::size() const {
   }
 
   // Assume no hpack encoding is applied.
-  size += header_block().TotalBytesUsed() +
-          header_block().size() * kPerHeaderHpackOverhead;
+  size += HeaderFieldBytes() + HeaderFieldCount() * kPerHeaderHpackOverhead;
   if (size > kHttp2MaxControlFrameSendSize) {
     size += GetNumberRequiredContinuationFrames(size) *
             kContinuationFrameMinimumSize;
@@ -499,7 +588,7 @@ size_t SpdyPushPromiseIR::size() const {
     size += padding_payload_len_;
   }
 
-  size += header_block().TotalBytesUsed();
+  size += HeaderFieldBytes();
   if (size > kHttp2MaxControlFrameSendSize) {
     size += GetNumberRequiredContinuationFrames(size) *
             kContinuationFrameMinimumSize;
