@@ -50,6 +50,43 @@ char output_buffer[kSize] = "";
 // frame_list_char is used to hold frames to be compared with output_buffer.
 const int64_t buffer_size = 64 * 1024;
 char frame_list_char[buffer_size] = "";
+
+// Copies the header list of `from`, if it has one, to `to`.
+void CopyHeaderList(const SpdyFrameWithHeaderBlockIR& from,
+                    SpdyFrameWithHeaderBlockIR* to) {
+  if (!from.has_header_list()) {
+    return;
+  }
+  to->ReserveHeaderList(from.HeaderFieldCount(), from.HeaderFieldBytes());
+  for (const auto& [name, value] : from.header_list()) {
+    to->AddToHeaderList(name, value);
+  }
+}
+
+using HeaderFields = std::vector<std::pair<std::string, std::string>>;
+
+// Sets `fields` on `frame` as a header list.
+void SetHeaderList(const HeaderFields& fields,
+                   SpdyFrameWithHeaderBlockIR* frame) {
+  size_t bytes = 0;
+  for (const auto& [name, value] : fields) {
+    bytes += name.size() + value.size();
+  }
+  frame->ReserveHeaderList(fields.size(), bytes);
+  for (const auto& [name, value] : fields) {
+    frame->AddToHeaderList(name, value);
+  }
+}
+
+// Sets `fields` on `frame` as a header block. Repeated names are joined.
+void SetHeaderBlock(const HeaderFields& fields,
+                    SpdyFrameWithHeaderBlockIR* frame) {
+  quiche::HttpHeaderBlock block;
+  for (const auto& [name, value] : fields) {
+    block.AppendValueOrAddHeader(name, value);
+  }
+  frame->set_header_block(std::move(block));
+}
 }  // namespace
 
 class MockDebugVisitor : public SpdyFramerDebugVisitorInterface {
@@ -94,6 +131,7 @@ class SpdyFramerPeer {
       const SpdyHeadersIR& headers) {
     auto new_headers = std::make_unique<SpdyHeadersIR>(
         headers.stream_id(), headers.header_block().Clone());
+    CopyHeaderList(headers, new_headers.get());
     new_headers->set_fin(headers.fin());
     new_headers->set_has_priority(headers.has_priority());
     new_headers->set_weight(headers.weight());
@@ -164,6 +202,7 @@ class SpdyFramerPeer {
     auto new_push_promise = std::make_unique<SpdyPushPromiseIR>(
         push_promise.stream_id(), push_promise.promised_stream_id(),
         push_promise.header_block().Clone());
+    CopyHeaderList(push_promise, new_push_promise.get());
     new_push_promise->set_fin(push_promise.fin());
     if (push_promise.padded()) {
       new_push_promise->set_padding_len(push_promise.padding_payload_len() + 1);
@@ -5072,6 +5111,171 @@ TEST_P(SpdyFramerTest, SpdyFrameIRSize) {
   const uint8_t kFlags = 0x11;
   SpdyUnknownIR unknown_ir(2, kType, kFlags, kDescription);
   CheckFrameAndIRSize(&unknown_ir, &framer, &output_);
+}
+
+// A header list is serialized to the same bytes as a header block with the same
+// fields, by both SerializeHeaders() and SpdyHeaderFrameIterator.
+TEST_P(SpdyFramerTest, HeaderListMatchesHeaderBlock) {
+  const HeaderFields fields = {
+      {"accept", "*/*"},
+      {":method", "GET"},
+      {":scheme", "https"},
+      {":authority", "www.example.com"},
+      {":path", "/"},
+      {"cookie", "a=b; c=d"},
+      {"user-agent", std::string(5000, 'u')},
+  };
+  SpdyFramer block_framer(SpdyFramer::ENABLE_COMPRESSION);
+  SpdyFramer list_framer(SpdyFramer::ENABLE_COMPRESSION);
+  for (int round = 0; round < 3; ++round) {
+    const SpdyStreamId stream_id = 1 + 2 * round;
+    SpdyHeadersIR block_headers(stream_id);
+    SpdyHeadersIR list_headers(stream_id);
+    SetHeaderBlock(fields, &block_headers);
+    SetHeaderList(fields, &list_headers);
+    for (SpdyHeadersIR* headers : {&block_headers, &list_headers}) {
+      headers->set_fin(round == 1);
+      if (round == 2) {
+        headers->set_has_priority(true);
+        headers->set_weight(42);
+        headers->set_padding_len(10);
+      }
+    }
+    EXPECT_EQ(block_headers.size(), list_headers.size());
+
+    const SpdySerializedFrame block_frame = SpdyFramerPeer::SerializeHeaders(
+        &block_framer, block_headers, use_output_ ? &output_ : nullptr);
+    const std::string block_bytes(block_frame.data(), block_frame.size());
+    const SpdySerializedFrame list_frame = SpdyFramerPeer::SerializeHeaders(
+        &list_framer, list_headers, use_output_ ? &output_ : nullptr);
+    const std::string list_bytes(list_frame.data(), list_frame.size());
+    EXPECT_EQ(block_bytes, list_bytes) << "round " << round;
+  }
+}
+
+// Repeated names in a header list are sent as separate fields, in order.
+TEST_P(SpdyFramerTest, HeaderListWithRepeatedNames) {
+  SpdyFramer framer(SpdyFramer::DISABLE_COMPRESSION);
+  SpdyHeadersIR headers(/* stream_id = */ 1);
+  SetHeaderList({{"set-cookie", "a=1"},
+                 {":status", "200"},
+                 {"x-foo", "bar"},
+                 {"set-cookie", "b=2"}},
+                &headers);
+  SpdySerializedFrame frame = SpdyFramerPeer::SerializeHeaders(
+      &framer, headers, use_output_ ? &output_ : nullptr);
+
+  HpackEncoder encoder;
+  encoder.DisableCompression();
+  const std::string expected_block =
+      encoder
+          .EncodeRepresentations({{":status", "200"},
+                                  {"set-cookie", "a=1"},
+                                  {"x-foo", "bar"},
+                                  {"set-cookie", "b=2"}})
+          ->Next(std::numeric_limits<size_t>::max());
+  EXPECT_EQ(
+      absl::string_view(frame.data(), frame.size()).substr(kFrameHeaderSize),
+      expected_block);
+
+  TestSpdyVisitor visitor(SpdyFramer::DISABLE_COMPRESSION);
+  visitor.SimulateInFramer(reinterpret_cast<unsigned char*>(frame.data()),
+                           frame.size());
+  EXPECT_EQ(0, visitor.error_count_);
+  EXPECT_EQ(1, visitor.headers_frame_count_);
+  EXPECT_THAT(visitor.headers_,
+              testing::ElementsAre(
+                  testing::Pair(":status", "200"),
+                  testing::Pair("set-cookie", absl::string_view("a=1\0b=2", 7)),
+                  testing::Pair("x-foo", "bar")));
+}
+
+// A header list too large for one frame is split into CONTINUATION frames.
+TEST_P(SpdyFramerTest, TooLargeHeaderListUsesContinuation) {
+  const HeaderFields fields = {
+      {"aa", std::string(kHttp2MaxControlFrameSendSize, 'x')},
+      {"bb", std::string(kHttp2MaxControlFrameSendSize, 'z')},
+  };
+  SpdyFramer block_framer(SpdyFramer::DISABLE_COMPRESSION);
+  SpdyHeadersIR block_headers(/* stream_id = */ 1);
+  SetHeaderBlock(fields, &block_headers);
+  const SpdySerializedFrame block_frame = SpdyFramerPeer::SerializeHeaders(
+      &block_framer, block_headers, use_output_ ? &output_ : nullptr);
+  const std::string block_bytes(block_frame.data(), block_frame.size());
+
+  SpdyFramer list_framer(SpdyFramer::DISABLE_COMPRESSION);
+  SpdyHeadersIR list_headers(/* stream_id = */ 1);
+  SetHeaderList(fields, &list_headers);
+  SpdySerializedFrame list_frame = SpdyFramerPeer::SerializeHeaders(
+      &list_framer, list_headers, use_output_ ? &output_ : nullptr);
+  EXPECT_EQ(block_bytes,
+            absl::string_view(list_frame.data(), list_frame.size()));
+
+  TestSpdyVisitor visitor(SpdyFramer::DISABLE_COMPRESSION);
+  visitor.SimulateInFramer(reinterpret_cast<unsigned char*>(list_frame.data()),
+                           list_frame.size());
+  EXPECT_TRUE(visitor.header_buffer_valid_);
+  EXPECT_EQ(0, visitor.error_count_);
+  EXPECT_EQ(1, visitor.headers_frame_count_);
+  EXPECT_EQ(2, visitor.continuation_count_);
+  EXPECT_EQ(block_headers.header_block(), visitor.headers_);
+}
+
+// A PUSH_PROMISE header list is serialized like the matching header block.
+TEST_P(SpdyFramerTest, PushPromiseHeaderListMatchesHeaderBlock) {
+  const HeaderFields fields = {
+      {":method", "GET"},
+      {":scheme", "https"},
+      {":authority", "www.example.com"},
+      {":path", "/style.css"},
+      {"accept", std::string(kHttp2MaxControlFrameSendSize, 'a')},
+  };
+  SpdyFramer block_framer(SpdyFramer::ENABLE_COMPRESSION);
+  SpdyPushPromiseIR block_push_promise(/* stream_id = */ 1,
+                                       /* promised_stream_id = */ 2);
+  SetHeaderBlock(fields, &block_push_promise);
+  const SpdySerializedFrame block_frame = SpdyFramerPeer::SerializePushPromise(
+      &block_framer, block_push_promise, use_output_ ? &output_ : nullptr);
+  const std::string block_bytes(block_frame.data(), block_frame.size());
+
+  SpdyFramer list_framer(SpdyFramer::ENABLE_COMPRESSION);
+  SpdyPushPromiseIR list_push_promise(/* stream_id = */ 1,
+                                      /* promised_stream_id = */ 2);
+  SetHeaderList(fields, &list_push_promise);
+  EXPECT_EQ(block_push_promise.size(), list_push_promise.size());
+  const SpdySerializedFrame list_frame = SpdyFramerPeer::SerializePushPromise(
+      &list_framer, list_push_promise, use_output_ ? &output_ : nullptr);
+  EXPECT_EQ(block_bytes,
+            absl::string_view(list_frame.data(), list_frame.size()));
+}
+
+// The debug visitor gets the same uncompressed size for a header list as for
+// the matching header block.
+TEST_P(SpdyFramerTest, HeaderListDebugVisitorSize) {
+  const HeaderFields fields = {{":status", "200"}, {"server", "test"}};
+  const size_t expected_size = 4 + (8 + 7 + 3) + (8 + 6 + 4);
+
+  testing::StrictMock<MockDebugVisitor> debug_visitor;
+  SpdyFramer framer(SpdyFramer::ENABLE_COMPRESSION);
+  framer.set_debug_visitor(&debug_visitor);
+  EXPECT_CALL(debug_visitor, OnSendCompressedFrame(1, SpdyFrameType::HEADERS,
+                                                   expected_size, _));
+  EXPECT_CALL(debug_visitor, OnSendCompressedFrame(3, SpdyFrameType::HEADERS,
+                                                   expected_size, _));
+
+  SpdyHeadersIR block_headers(/* stream_id = */ 1);
+  SetHeaderBlock(fields, &block_headers);
+  SpdyHeadersIR list_headers(/* stream_id = */ 3);
+  SetHeaderList(fields, &list_headers);
+  if (use_output_) {
+    output_.Reset();
+    EXPECT_TRUE(framer.SerializeHeaders(block_headers, &output_));
+    output_.Reset();
+    EXPECT_TRUE(framer.SerializeHeaders(list_headers, &output_));
+  } else {
+    framer.SerializeHeaders(block_headers);
+    framer.SerializeHeaders(list_headers);
+  }
 }
 
 }  // namespace test

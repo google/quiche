@@ -273,6 +273,77 @@ TEST(SpdyDataIRTest, Construct) {
   EXPECT_EQ(28, d8.flow_control_window_consumed());
 }
 
+TEST(SpdyHeadersIRTest, HeaderList) {
+  SpdyHeadersIR headers(/* stream_id = */ 1);
+  EXPECT_FALSE(headers.has_header_list());
+  EXPECT_EQ(0u, headers.HeaderFieldCount());
+  EXPECT_EQ(0u, headers.HeaderFieldBytes());
+
+  std::string name = "set-cookie";
+  std::string value = "a=1";
+  headers.ReserveHeaderList(3, 3 + 10 + 3 + 10 + 3 + 7);
+  headers.AddToHeaderList(":status", "200");
+  headers.AddToHeaderList(name, value);
+  headers.AddToHeaderList("set-cookie", "b=2");
+  // The list holds copies.
+  name = "modified";
+  value = "modified";
+
+  EXPECT_TRUE(headers.has_header_list());
+  EXPECT_TRUE(headers.header_block().empty());
+  EXPECT_THAT(headers.header_list(),
+              testing::ElementsAre(testing::Pair(":status", "200"),
+                                   testing::Pair("set-cookie", "a=1"),
+                                   testing::Pair("set-cookie", "b=2")));
+  EXPECT_EQ(3u, headers.HeaderFieldCount());
+  EXPECT_EQ(36u, headers.HeaderFieldBytes());
+
+  // The frame size estimate is the same as for a header block with the same
+  // fields.
+  SpdyHeadersIR block_headers(/* stream_id = */ 1);
+  block_headers.SetHeader(":status", "200");
+  block_headers.SetHeader("set-cookie", "a=1");
+  block_headers.SetHeader("set-cooki2", "b=2");
+  EXPECT_EQ(3u, block_headers.HeaderFieldCount());
+  EXPECT_EQ(block_headers.HeaderFieldBytes(), headers.HeaderFieldBytes());
+  EXPECT_EQ(block_headers.size(), headers.size());
+}
+
+TEST(SpdyHeadersIRTest, EmptyHeaderList) {
+  SpdyHeadersIR headers(/* stream_id = */ 1);
+  headers.ReserveHeaderList(1, 0);
+  headers.AddToHeaderList("", "");
+  EXPECT_TRUE(headers.has_header_list());
+  EXPECT_THAT(headers.header_list(),
+              testing::ElementsAre(testing::Pair("", "")));
+  EXPECT_EQ(0u, headers.HeaderFieldBytes());
+}
+
+TEST(SpdyHeadersIRTest, HeaderListOverflow) {
+  SpdyHeadersIR headers(/* stream_id = */ 1);
+  headers.ReserveHeaderList(2, 10);
+  headers.AddToHeaderList(":status", "200");
+  EXPECT_QUICHE_BUG(headers.AddToHeaderList("server", "x"),
+                    "does not fit in the reserved header list");
+  EXPECT_THAT(headers.header_list(),
+              testing::ElementsAre(testing::Pair(":status", "200")));
+  EXPECT_EQ(10u, headers.HeaderFieldBytes());
+}
+
+TEST(SpdyPushPromiseIRTest, HeaderList) {
+  SpdyPushPromiseIR push_promise(/* stream_id = */ 1,
+                                 /* promised_stream_id = */ 2);
+  push_promise.ReserveHeaderList(1, 5 + 1);
+  push_promise.AddToHeaderList(":path", "/");
+  EXPECT_THAT(push_promise.header_list(),
+              testing::ElementsAre(testing::Pair(":path", "/")));
+
+  SpdyPushPromiseIR block_push_promise(/* stream_id = */ 1,
+                                       /* promised_stream_id = */ 2);
+  block_push_promise.SetHeader(":path", "/");
+  EXPECT_EQ(block_push_promise.size(), push_promise.size());
+}
+
 TEST(SpdySerializedFrameTest, Basic) {
   const std::string data = "0123456789";
   auto buffer = std::make_unique<char[]>(data.length());

@@ -890,7 +890,7 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
         // instead.
         CloseStream(stream_id, Http2ErrorCode::INTERNAL_ERROR);
       } else {
-        SendTrailers(stream_id, std::move(*block_ptr));
+        SendTrailers(std::move(block_ptr));
       }
     }
     return SendResult::SEND_OK;
@@ -974,7 +974,7 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
           // No more work on this stream; it has been closed.
           break;
         } else {
-          SendTrailers(stream_id, std::move(*block_ptr));
+          SendTrailers(std::move(block_ptr));
         }
       }
       AbandonData(state);
@@ -1083,11 +1083,11 @@ int32_t OgHttp2Session::SubmitRequest(absl::Span<const Header> headers,
     // TODO(diannahu): There should probably be a limit to the number of allowed
     // pending streams.
     pending_streams_.insert(
-        {stream_id,
-         PendingStreamState{ToHeaderBlock(headers), user_data, end_stream}});
+        {stream_id, PendingStreamState{ToHeadersFrame(stream_id, headers),
+                                       user_data, end_stream}});
     StartPendingStreams();
   } else {
-    StartRequest(stream_id, ToHeaderBlock(headers), user_data, end_stream);
+    StartRequest(ToHeadersFrame(stream_id, headers), user_data, end_stream);
   }
   return stream_id;
 }
@@ -1105,7 +1105,7 @@ int OgHttp2Session::SubmitResponse(Http2StreamId stream_id,
     iter->second.check_visitor_for_body = true;
     write_scheduler_.MarkStreamReady(stream_id, false);
   }
-  SendHeaders(stream_id, ToHeaderBlock(headers), end_stream);
+  SendHeaders(ToHeadersFrame(stream_id, headers), end_stream);
   return 0;
 }
 
@@ -1129,11 +1129,10 @@ int OgHttp2Session::SubmitTrailer(Http2StreamId stream_id,
   }
   if (!HasMoreData(state)) {
     // Enqueue trailers immediately.
-    SendTrailers(stream_id, ToHeaderBlock(trailers));
+    SendTrailers(ToHeadersFrame(stream_id, trailers));
   } else {
     // Save trailers so they can be written once data is done.
-    state.trailers =
-        std::make_unique<quiche::HttpHeaderBlock>(ToHeaderBlock(trailers));
+    state.trailers = ToHeadersFrame(stream_id, trailers);
     trailers_ready_.insert(stream_id);
   }
   return 0;
@@ -1915,21 +1914,17 @@ void OgHttp2Session::SendWindowUpdate(Http2StreamId stream_id,
       std::make_unique<spdy::SpdyWindowUpdateIR>(stream_id, update_delta));
 }
 
-void OgHttp2Session::SendHeaders(Http2StreamId stream_id,
-                                 quiche::HttpHeaderBlock headers,
+void OgHttp2Session::SendHeaders(std::unique_ptr<spdy::SpdyHeadersIR> headers,
                                  bool end_stream) {
-  auto frame =
-      std::make_unique<spdy::SpdyHeadersIR>(stream_id, std::move(headers));
-  frame->set_fin(end_stream);
-  EnqueueFrame(std::move(frame));
+  headers->set_fin(end_stream);
+  EnqueueFrame(std::move(headers));
 }
 
-void OgHttp2Session::SendTrailers(Http2StreamId stream_id,
-                                  quiche::HttpHeaderBlock trailers) {
-  auto frame =
-      std::make_unique<spdy::SpdyHeadersIR>(stream_id, std::move(trailers));
-  frame->set_fin(true);
-  EnqueueFrame(std::move(frame));
+void OgHttp2Session::SendTrailers(
+    std::unique_ptr<spdy::SpdyHeadersIR> trailers) {
+  const Http2StreamId stream_id = trailers->stream_id();
+  trailers->set_fin(true);
+  EnqueueFrame(std::move(trailers));
   trailers_ready_.erase(stream_id);
 }
 
@@ -1982,9 +1977,9 @@ OgHttp2Session::StreamStateMap::iterator OgHttp2Session::CreateStream(
   return iter;
 }
 
-void OgHttp2Session::StartRequest(Http2StreamId stream_id,
-                                  quiche::HttpHeaderBlock headers,
+void OgHttp2Session::StartRequest(std::unique_ptr<spdy::SpdyHeadersIR> headers,
                                   void* user_data, bool end_stream) {
+  const Http2StreamId stream_id = headers->stream_id();
   if (received_goaway_) {
     // Do not start new streams after receiving a GOAWAY.
     goaway_rejected_streams_.insert(stream_id);
@@ -1997,19 +1992,19 @@ void OgHttp2Session::StartRequest(Http2StreamId stream_id,
     write_scheduler_.MarkStreamReady(stream_id, false);
   }
   iter->second.user_data = user_data;
-  for (const auto& [name, value] : headers) {
+  for (const auto& [name, value] : headers->header_list()) {
     if (name == kHttp2MethodPseudoHeader && value == kHeadValue) {
       iter->second.sent_head_method = true;
     }
   }
-  SendHeaders(stream_id, std::move(headers), end_stream);
+  SendHeaders(std::move(headers), end_stream);
 }
 
 void OgHttp2Session::StartPendingStreams() {
   while (!pending_streams_.empty() && CanCreateStream()) {
-    auto& [stream_id, pending_stream] = pending_streams_.front();
-    StartRequest(stream_id, std::move(pending_stream.headers),
-                 pending_stream.user_data, pending_stream.end_stream);
+    auto& pending_stream = pending_streams_.front().second;
+    StartRequest(std::move(pending_stream.headers), pending_stream.user_data,
+                 pending_stream.end_stream);
     pending_streams_.pop_front();
   }
 }

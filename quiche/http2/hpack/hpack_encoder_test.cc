@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -970,6 +971,78 @@ TEST_P(HpackEncoderTest, HeaderTableSizeUpdatesWithGreaterSize) {
   HpackEntry* new_entry = &peer_.table_peer().dynamic_entries()->back();
   EXPECT_EQ(new_entry->name(), "key3");
   EXPECT_EQ(new_entry->value(), "value3");
+}
+
+// EncodeHeaderList() emits the same bytes as EncodeHeaderBlock() for the same
+// fields, including pseudo-headers that follow regular headers, cookies, and
+// indexing state carried across blocks.
+TEST(HpackEncoderHeaderListTest, MatchesEncodeHeaderBlock) {
+  for (bool crumble : {false, true}) {
+    HpackEncoder block_encoder;
+    HpackEncoder list_encoder;
+    if (!crumble) {
+      block_encoder.DisableCookieCrumbling();
+      list_encoder.DisableCookieCrumbling();
+    }
+    const std::string user_agent(5000, 'u');
+    const std::vector<HpackEncoder::Representation> fields = {
+        {"accept", "text/html"},
+        {":method", "GET"},
+        {":authority", "www.example.com"},
+        {":path", "/index.html"},
+        {"cookie", "a=b; c=d"},
+        {"user-agent", user_agent},
+        {"x-request-id", "0123456789"},
+    };
+    for (int round = 0; round < 3; ++round) {
+      quiche::HttpHeaderBlock block;
+      for (const auto& [name, value] : fields) {
+        block.AppendValueOrAddHeader(name, value);
+      }
+      EXPECT_EQ(block_encoder.EncodeHeaderBlock(block),
+                list_encoder.EncodeHeaderList(fields))
+          << "crumble=" << crumble << " round=" << round;
+    }
+  }
+}
+
+// Repeated names are encoded as separate fields, in order.
+TEST(HpackEncoderHeaderListTest, RepeatedNames) {
+  HpackEncoder list_encoder;
+  list_encoder.DisableCompression();
+  HpackEncoder expected_encoder;
+  expected_encoder.DisableCompression();
+  const std::vector<HpackEncoder::Representation> fields = {
+      {":status", "200"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}};
+  auto expected = expected_encoder.EncodeRepresentations(fields);
+  EXPECT_EQ(expected->Next(std::numeric_limits<size_t>::max()),
+            list_encoder.EncodeHeaderList(fields));
+}
+
+// EncodeHeaderListProgressively() emits the same bytes as EncodeHeaderList(),
+// however the output is split.
+TEST(HpackEncoderHeaderListTest, Progressive) {
+  const std::string user_agent(1000, 'u');
+  const std::vector<HpackEncoder::Representation> fields = {
+      {"accept", "text/html"},  {":method", "GET"},
+      {":path", "/index.html"}, {"cookie", "a=b; c=d"},
+      {"set-cookie", "a=1"},    {"user-agent", user_agent},
+      {"set-cookie", "b=2"},
+  };
+  for (size_t chunk : {size_t{1}, size_t{100}, size_t{100000}}) {
+    HpackEncoder list_encoder;
+    HpackEncoder progressive_encoder;
+    for (int round = 0; round < 2; ++round) {
+      const std::string expected = list_encoder.EncodeHeaderList(fields);
+      std::unique_ptr<HpackEncoder::ProgressiveEncoder> encoderator =
+          progressive_encoder.EncodeHeaderListProgressively(fields);
+      std::string actual;
+      while (encoderator->HasNext()) {
+        actual.append(encoderator->Next(chunk));
+      }
+      EXPECT_EQ(expected, actual) << "chunk=" << chunk << " round=" << round;
+    }
+  }
 }
 
 }  // namespace
