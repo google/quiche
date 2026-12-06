@@ -21,6 +21,7 @@
 
 namespace http2 {
 namespace adapter {
+
 namespace test {
 namespace {
 
