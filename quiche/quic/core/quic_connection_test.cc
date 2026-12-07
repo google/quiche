@@ -22442,6 +22442,37 @@ TEST_P(QuicConnectionTest,
 }
 
 TEST_P(QuicConnectionTest,
+       SendAcksAfterOnCanWriteServerRetransmitsInitialBeforeOnCanWrite) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  EnableSendAcksAfterOnCanWrite();
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_INITIAL);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_INITIAL);
+  connection_.SendCryptoDataWithString("server_hello", 0, ENCRYPTION_INITIAL);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_HANDSHAKE);
+
+  bool can_write = true;
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly([&] {
+    return can_write;
+  });
+  EXPECT_CALL(visitor_, OnCanWrite()).WillOnce([&] {
+    can_write = false;
+    ASSERT_EQ(QuicPacketNumber(2),
+              connection_.sent_packet_manager().GetLargestSentPacket());
+    const QuicTransmissionInfo& info =
+        connection_.sent_packet_manager().unacked_packets().GetTransmissionInfo(
+            QuicPacketNumber(2));
+    EXPECT_EQ(ENCRYPTION_INITIAL, info.encryption_level);
+    EXPECT_EQ(PTO_RETRANSMISSION, info.transmission_type);
+  });
+  ProcessCryptoPacketAtLevel(3, ENCRYPTION_INITIAL);
+}
+
+TEST_P(QuicConnectionTest,
        CoalesceOneRttPingWithHandshakeDisabledWithoutConnectionOption) {
   if (!connection_.SupportsMultiplePacketNumberSpaces()) {
     return;

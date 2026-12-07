@@ -3071,6 +3071,13 @@ void QuicConnection::OnCanWrite() {
   WriteQueuedPackets();
   if (send_acks_after_on_can_write_) {
     QUIC_RELOADABLE_FLAG_COUNT_N(quic_send_acks_after_on_can_write2, 1, 2);
+    if (perspective_ == Perspective::IS_SERVER &&
+        active_ack_deferrer_ == nullptr &&
+        framer_.HasEncrypterOfEncryptionLevel(ENCRYPTION_INITIAL)) {
+      // Retransmit unacked INITIAL CRYPTO before buffered HANDSHAKE writes
+      // exhaust the anti-amplification budget.
+      MaybeBundleCryptoDataWithAcks();
+    }
     // Sending queued packets may have caused the socket to become write
     // blocked, or the congestion manager to prohibit sending.
     const bool can_write_retransmittable = CanWrite(HAS_RETRANSMITTABLE_DATA);
