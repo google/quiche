@@ -583,12 +583,8 @@ TEST_P(BbrDefaultTopologyTest, SimpleTransfer) {
 
   // The margin here is quite high, since there exists a possibility that the
   // connection just exited high gain cycle.
-  if (IsBbr3()) {
-    EXPECT_GE(params.RTT() * 2.5, rtt_stats()->smoothed_rtt());
-    EXPECT_APPROX_EQ(params.RTT(), rtt_stats()->min_rtt(), 0.2f);
-  } else {
-    EXPECT_APPROX_EQ(params.RTT(), rtt_stats()->smoothed_rtt(), 1.0f);
-  }
+  EXPECT_GE(params.RTT() * 2.5, rtt_stats()->smoothed_rtt());
+  EXPECT_APPROX_EQ(params.RTT(), rtt_stats()->min_rtt(), 0.2f);
 }
 
 TEST_P(BbrDefaultTopologyTest, SimpleTransferB2RC) {
