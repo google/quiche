@@ -652,6 +652,10 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
        config.HasClientSentConnectionOption(kC1RP, perspective_))) {
     coalesce_one_rtt_ping_with_handshake_ = true;
   }
+  if (perspective_ == Perspective::IS_CLIENT && version().IsIetfQuic() &&
+      config.HasClientRequestedIndependentOption(kFPUP, perspective_)) {
+    fast_pto_on_undecryptable_packet_ = true;
+  }
 
   if (config.HasClientRequestedIndependentOption(kINVC, perspective_)) {
     send_connection_close_for_invalid_version_ = true;
@@ -4580,8 +4584,27 @@ void QuicConnection::OnRetransmissionAlarm() {
 
   QuicPacketNumber previous_created_packet_number =
       packet_creator_.packet_number();
+  const bool undecryptable_packet_pto_pending =
+      undecryptable_packet_pto_deadline_.IsInitialized() &&
+      SupportsMultiplePacketNumberSpaces() && !IsHandshakeConfirmed() &&
+      !framer_.HasDecrypterOfEncryptionLevel(ENCRYPTION_HANDSHAKE) &&
+      !undecryptable_packets_.empty();
   const auto retransmission_mode =
       sent_packet_manager_.OnRetransmissionTimeout();
+  if (retransmission_mode == QuicSentPacketManager::PTO_MODE ||
+      !undecryptable_packet_pto_pending ||
+      clock_->ApproximateNow() >= undecryptable_packet_pto_deadline_) {
+    // Keep the fast PTO deadline if the alarm fired before it for another
+    // reason, such as an earlier loss detection timeout, so the fast PTO
+    // still gets sent.
+    undecryptable_packet_pto_deadline_ = QuicTime::Zero();
+  }
+  if (undecryptable_packet_pto_pending &&
+      retransmission_mode == QuicSentPacketManager::PTO_MODE) {
+    // The peer has responded, so don't carry over PTO backoff from before the
+    // response.
+    sent_packet_manager_.ResetConsecutivePtoCount();
+  }
   if (retransmission_mode == QuicSentPacketManager::PTO_MODE) {
     // Skip a packet number when PTO fires to elicit an immediate ACK.
     const QuicPacketCount num_packet_numbers_to_skip = 1;
@@ -4833,6 +4856,17 @@ void QuicConnection::QueueUndecryptablePacket(
   undecryptable_packets_.emplace_back(packet, decryption_level,
                                       last_received_packet_info_);
   if (perspective_ == Perspective::IS_CLIENT) {
+    // Receiving any packet that can't be decrypted before HANDSHAKE keys
+    // indicates the server has received the ClientHello and responded, but the
+    // server's INITIAL may have been lost and the server may be blocked by the
+    // anti-amplification limit. Arm a fast PTO once, regardless of prior PTOs.
+    if (fast_pto_on_undecryptable_packet_ &&
+        SupportsMultiplePacketNumberSpaces() && !IsHandshakeConfirmed() &&
+        !framer_.HasDecrypterOfEncryptionLevel(ENCRYPTION_HANDSHAKE)) {
+      fast_pto_on_undecryptable_packet_ = false;
+      undecryptable_packet_pto_deadline_ =
+          clock_->ApproximateNow() + kAlarmGranularity;
+    }
     SetRetransmissionAlarm();
   }
 }
@@ -7288,13 +7322,21 @@ bool QuicConnection::ShouldDetectBlackhole() const {
 QuicTime QuicConnection::GetRetransmissionDeadline() const {
   if (perspective_ == Perspective::IS_CLIENT &&
       SupportsMultiplePacketNumberSpaces() && !IsHandshakeConfirmed() &&
-      stats_.pto_count == 0 &&
       !framer_.HasDecrypterOfEncryptionLevel(ENCRYPTION_HANDSHAKE) &&
       !undecryptable_packets_.empty()) {
-    // Retransmits ClientHello quickly when a Handshake or 1-RTT packet is
-    // received prior to having Handshake keys. Adding kAlarmGranulary will
-    // avoid spurious retransmissions in the case of small-scale reordering.
-    return clock_->ApproximateNow() + kAlarmGranularity;
+    if (undecryptable_packet_pto_deadline_.IsInitialized()) {
+      // Set by the FPUP connection option.
+      const QuicTime pto_time = sent_packet_manager_.GetRetransmissionTime();
+      return pto_time.IsInitialized()
+                 ? std::min(undecryptable_packet_pto_deadline_, pto_time)
+                 : QuicTime::Zero();
+    }
+    if (stats_.pto_count == 0) {
+      // Retransmits ClientHello quickly when a Handshake or 1-RTT packet is
+      // received prior to having Handshake keys. Adding kAlarmGranulary will
+      // avoid spurious retransmissions in the case of small-scale reordering.
+      return clock_->ApproximateNow() + kAlarmGranularity;
+    }
   }
   return sent_packet_manager_.GetRetransmissionTime();
 }

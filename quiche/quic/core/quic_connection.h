@@ -2696,6 +2696,13 @@ class QUICHE_EXPORT QuicConnection
   // If true, coalesces a 1-RTT PING with HANDSHAKE retransmissions and PTO
   // probes. Set by the client-only C1RP connection option.
   bool coalesce_one_rtt_ping_with_handshake_ : 1 = false;
+  // Set by the client-only FPUP connection option, and cleared once the fast
+  // PTO has been armed on receipt of an undecryptable packet, so it is armed
+  // at most once per connection.
+  bool fast_pto_on_undecryptable_packet_ : 1 = false;
+  // When initialized, the time at which the fast PTO armed upon receipt of the
+  // first undecryptable packet should fire.
+  QuicTime undecryptable_packet_pto_deadline_ = QuicTime::Zero();
 };
 
 }  // namespace quic

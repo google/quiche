@@ -728,6 +728,36 @@ class QuicConnectionTest : public QuicTestWithParam<TestParams> {
     }
   }
 
+  // Applies `config` to the client connection, allows the peer to send
+  // HANDSHAKE packets which the client cannot yet decrypt, and sends an INITIAL
+  // ClientHello of `client_hello_size` bytes.
+  void SendClientHelloForUndecryptablePacketTest(const QuicConfig& config,
+                                                 size_t client_hello_size) {
+    EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+    EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+    EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+    connection_.SetFromConfig(config);
+    peer_framer_.SetEncrypter(
+        ENCRYPTION_HANDSHAKE,
+        std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+    std::string initial_data(client_hello_size, 'a');
+    connection_.producer()->SaveCryptoData(ENCRYPTION_INITIAL, 0, initial_data);
+    QuicConnection::ScopedPacketFlusher flusher(&connection_);
+    connection_.SetDefaultEncryptionLevel(ENCRYPTION_INITIAL);
+    connection_.SendCryptoData(ENCRYPTION_INITIAL, initial_data.size(), 0);
+  }
+
+  // Advances the clock to the retransmission alarm deadline and fires it.
+  testing::AssertionResult AdvanceToAndFireRetransmissionAlarm() {
+    if (!connection_.GetRetransmissionAlarm()->IsSet()) {
+      return testing::AssertionFailure() << "Retransmission alarm is not set.";
+    }
+    clock_.AdvanceTime(connection_.GetRetransmissionAlarm()->deadline() -
+                       clock_.ApproximateNow());
+    connection_.GetRetransmissionAlarm()->Fire();
+    return testing::AssertionSuccess();
+  }
+
   void ProcessPacket(uint64_t number) {
     EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(1);
     ProcessDataPacket(number);
@@ -23071,6 +23101,419 @@ TEST_P(QuicConnectionTest,
   EXPECT_EQ(QuicPacketNumber(3u),
             connection_.sent_packet_manager().GetLargestSentPacket());
   EXPECT_EQ(0u, connection_.GetStats().ping_frames_sent);
+}
+
+TEST_P(QuicConnectionTest,
+       NoFastPtoOnUndecryptablePacketAfterPriorPtoWithoutFPUP) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  EXPECT_EQ(1u, writer_->packets_write_attempts());
+
+  // Fire one INITIAL PTO so stats_.pto_count > 0.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, writer_->packets_write_attempts());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(1u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  // Receive an undecryptable HANDSHAKE packet before HANDSHAKE keys are
+  // installed. Without FPUP and with stats_.pto_count > 0, the retransmission
+  // alarm is not shortened to kAlarmGranularity.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketIgnoredWhenSentAsWireOption) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  // FPUP is a client-only independent option and must not be enabled via
+  // SetConnectionOptionsToSend (which sends options on the wire).
+  QuicConfig config;
+  config.SetConnectionOptionsToSend({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  EXPECT_EQ(1u, writer_->packets_write_attempts());
+
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest, FastPtoOnUndecryptablePacketIgnoredOnServer) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  writer_->set_perspective(Perspective::IS_SERVER);
+  QuicPacketCreatorPeer::SetSendVersionInPacket(creator_, false);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+
+  QuicConfig config;
+  config.SetInitialReceivedConnectionOptions({kFPUP});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  peer_framer_.SetEncrypter(
+      ENCRYPTION_HANDSHAKE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+
+  std::string initial_data(100, 'a');
+  connection_.producer()->SaveCryptoData(ENCRYPTION_INITIAL, 0, initial_data);
+  {
+    QuicConnection::ScopedPacketFlusher flusher(&connection_);
+    connection_.SetDefaultEncryptionLevel(ENCRYPTION_INITIAL);
+    connection_.SendCryptoData(ENCRYPTION_INITIAL, initial_data.size(), 0);
+  }
+  ASSERT_EQ(1u, writer_->packets_write_attempts());
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+
+  // Server ignores client-only FPUP and does not arm a 1ms fast PTO.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketAfterPriorPtoResetsBackoff) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  EXPECT_EQ(1u, writer_->packets_write_attempts());
+
+  // Fire two INITIAL PTOs so stats_.pto_count == 2 and
+  // consecutive_pto_count == 2.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(3u, writer_->packets_write_attempts());
+  EXPECT_EQ(2u, connection_.GetStats().pto_count);
+  EXPECT_EQ(2u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  // Receive the first undecryptable HANDSHAKE packet before HANDSHAKE keys are
+  // installed. Even though stats_.pto_count > 0, the retransmission alarm is
+  // armed for kAlarmGranularity.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // Firing the fast PTO retransmits the ClientHello and resets
+  // consecutive_pto_count to 0 so pre-response PTO backoff does not carry over.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(4u, writer_->packets_write_attempts());
+  EXPECT_EQ(3u, connection_.GetStats().pto_count);
+  EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  // Receiving a second undecryptable HANDSHAKE packet does not arm another
+  // fast PTO.
+  ProcessCryptoPacketAtLevel(2, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(2u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketNotConsumedByLossTimeout) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, writer_->packets_write_attempts());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(1u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  // Arm a loss detection timeout that expires before the fast PTO. It is
+  // cleared once loss detection runs.
+  QuicTime loss_timeout =
+      clock_.ApproximateNow() + QuicTime::Delta::FromMicroseconds(500);
+  EXPECT_CALL(*loss_algorithm_, GetLossTimeout())
+      .WillRepeatedly([&loss_timeout]() { return loss_timeout; });
+  EXPECT_CALL(*loss_algorithm_, DetectLosses(_, _, _, _, _, _))
+      .WillRepeatedly([&loss_timeout]() {
+        loss_timeout = QuicTime::Zero();
+        return LossDetectionInterface::DetectionStats();
+      });
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+
+  const QuicTime fast_pto_deadline =
+      clock_.ApproximateNow() + kAlarmGranularity;
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(loss_timeout, connection_.GetRetransmissionAlarm()->deadline());
+
+  // The loss detection timeout fires first. The fast PTO remains armed and
+  // PTO backoff is not reset.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().loss_timeout_count);
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(1u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+  EXPECT_EQ(fast_pto_deadline,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // The fast PTO then fires, retransmits the ClientHello, and resets backoff.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(3u, writer_->packets_write_attempts());
+  EXPECT_EQ(2u, connection_.GetStats().pto_count);
+  EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+}
+
+// Regression test for an infinite loop: when the fast PTO deadline is reached
+// while a later loss detection timeout is pending, OnRetransmissionTimeout
+// returns LOSS_MODE. The expired fast PTO deadline must not be kept, or the
+// retransmission alarm is re-armed in the past and fires forever.
+TEST_P(QuicConnectionTest,
+       ExpiredFastPtoDeadlineClearedWhenLaterLossTimeoutPending) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+
+  // A loss detection timeout is pending, later than the fast PTO, and it is
+  // not cleared by running loss detection.
+  const QuicTime loss_timeout =
+      clock_.ApproximateNow() + QuicTime::Delta::FromMilliseconds(10);
+  EXPECT_CALL(*loss_algorithm_, GetLossTimeout())
+      .WillRepeatedly(Return(loss_timeout));
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // The alarm fires at the fast PTO deadline in LOSS_MODE. Afterwards, it is
+  // re-armed for the loss detection timeout, not in the past.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().loss_timeout_count);
+  ASSERT_TRUE(connection_.GetRetransmissionAlarm()->IsSet());
+  EXPECT_EQ(loss_timeout, connection_.GetRetransmissionAlarm()->deadline());
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketAfterClientHelloAcknowledged) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  EXPECT_EQ(1u, writer_->packets_write_attempts());
+
+  // The server acknowledges the ClientHello in an ACK-only INITIAL packet, so
+  // nothing is in flight. The PTO remains armed because the server may be
+  // blocked by the anti-amplification limit.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  QuicAckFrame ack_frame = InitAckFrame(1);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _));
+  ProcessFramePacketAtLevel(1, QuicFrame(&ack_frame), ENCRYPTION_INITIAL);
+  EXPECT_FALSE(connection_.sent_packet_manager().HasInFlightPackets());
+  ASSERT_TRUE(connection_.GetRetransmissionAlarm()->IsSet());
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+
+  // An undecryptable HANDSHAKE packet moves the armed PTO earlier.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // With nothing in flight, the fast PTO sends an INITIAL PING.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, writer_->packets_write_attempts());
+  EXPECT_EQ(1u, writer_->ping_frames().size());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketNotArmedWhilePtoProbePending) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  EXPECT_EQ(1u, writer_->packets_write_attempts());
+
+  // Acknowledge the ClientHello so nothing is in flight.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  QuicAckFrame ack_frame = InitAckFrame(1);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _));
+  ProcessFramePacketAtLevel(1, QuicFrame(&ack_frame), ENCRYPTION_INITIAL);
+  EXPECT_FALSE(connection_.sent_packet_manager().HasInFlightPackets());
+
+  // Fire a PTO while the writer is blocked and the visitor has data to write.
+  // Nothing is serialized, leaving pending_timer_transmission_count_ == 1 and
+  // the retransmission alarm unset.
+  writer_->SetWriteBlocked();
+  EXPECT_CALL(visitor_, OnWriteBlocked()).Times(AnyNumber());
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(true));
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(
+      1u, connection_.sent_packet_manager().pending_timer_transmission_count());
+  EXPECT_FALSE(connection_.GetRetransmissionAlarm()->IsSet());
+
+  // Receiving an undecryptable HANDSHAKE packet must not arm the
+  // retransmission alarm while PTO transmission credit is still pending.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_FALSE(connection_.GetRetransmissionAlarm()->IsSet());
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketIgnoredAfterHandshakeKeysInstalled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // HANDSHAKE keys become available before the fast PTO fires.
+  SetDecrypter(ENCRYPTION_HANDSHAKE,
+               std::make_unique<StrictTaggingDecrypter>(ENCRYPTION_HANDSHAKE));
+
+  // When the alarm fires, it is a regular PTO and backoff is not reset.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(3u, connection_.GetStats().pto_count);
+  EXPECT_EQ(3u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketIgnoredAfterHandshakeConfirmed) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // Handshake completes and is confirmed, discarding HANDSHAKE keys while
+  // undecryptable_packets_ is still non-empty.
+  SetDecrypter(ENCRYPTION_HANDSHAKE,
+               std::make_unique<StrictTaggingDecrypter>(ENCRYPTION_HANDSHAKE));
+  connection_.RemoveDecrypter(ENCRYPTION_HANDSHAKE);
+  EXPECT_CALL(visitor_, GetHandshakeState())
+      .WillRepeatedly(Return(HANDSHAKE_CONFIRMED));
+
+  // A subsequent PTO must not reset consecutive_pto_count.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(3u, connection_.GetStats().pto_count);
+  EXPECT_EQ(3u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+}
+
+TEST_P(QuicConnectionTest, FastPtoDeadlineClearedWhenEarlierRegularPtoFires) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  QuicConfig config;
+  config.SetClientConnectionOptions({kFPUP});
+  SendClientHelloForUndecryptablePacketTest(config, /*client_hello_size=*/100);
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(1u, connection_.GetStats().pto_count);
+  EXPECT_EQ(1u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  // Advance to 500us before the next regular PTO deadline.
+  const QuicTime regular_pto_deadline =
+      connection_.GetRetransmissionAlarm()->deadline();
+  clock_.AdvanceTime(regular_pto_deadline - clock_.ApproximateNow() -
+                     QuicTime::Delta::FromMicroseconds(500));
+
+  // Receiving an undecryptable HANDSHAKE packet sets the fast PTO deadline to
+  // now + 1ms, which is later than the regular PTO deadline. The alarm stays
+  // at the earlier regular PTO deadline.
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(regular_pto_deadline,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // Firing the regular PTO resets backoff and clears the fast PTO deadline
+  // even though now < undecryptable_packet_pto_deadline_, so the alarm is not
+  // re-armed for 500us later.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(2u, connection_.GetStats().pto_count);
+  EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+  EXPECT_GT(connection_.GetRetransmissionAlarm()->deadline() -
+                clock_.ApproximateNow(),
+            kAlarmGranularity);
+}
+
+TEST_P(QuicConnectionTest,
+       FastPtoOnUndecryptablePacketWithPto2SendsTwoClientHelloPackets) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_handshake_pto_two_packets, true);
+  QuicConfig config;
+  config.SetConnectionOptionsToSend({kPTO2});
+  config.SetClientConnectionOptions({kFPUP});
+  // A ClientHello which spans two packets, such as a post-quantum ClientHello.
+  SendClientHelloForUndecryptablePacketTest(config,
+                                            /*client_hello_size=*/2000);
+  EXPECT_EQ(2u, writer_->packets_write_attempts());
+
+  // The first PTO sends two probe packets.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(4u, writer_->packets_write_attempts());
+  EXPECT_EQ(1u, connection_.sent_packet_manager().GetConsecutivePtoCount());
+
+  ProcessCryptoPacketAtLevel(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_EQ(1u, QuicConnectionPeer::NumUndecryptablePackets(&connection_));
+  EXPECT_EQ(clock_.ApproximateNow() + kAlarmGranularity,
+            connection_.GetRetransmissionAlarm()->deadline());
+
+  // The fast PTO retransmits both ClientHello packets.
+  ASSERT_TRUE(AdvanceToAndFireRetransmissionAlarm());
+  EXPECT_EQ(6u, writer_->packets_write_attempts());
+  EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
 }
 
 }  // namespace

@@ -445,6 +445,8 @@ class QUICHE_EXPORT QuicSentPacketManager {
     unacked_packets_.SetSessionNotifier(session_notifier);
   }
 
+  void ResetConsecutivePtoCount() { consecutive_pto_count_ = 0; }
+
   NextReleaseTimeResult GetNextReleaseTime() const;
 
   QuicPacketCount initial_congestion_window() const {
