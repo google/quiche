@@ -1109,7 +1109,7 @@ class QUICHE_EXPORT QuicConnection
   // while still allowing outgoing data or control packets to opportunistically
   // bundle pending ACKs. When the outermost deferrer goes out of scope, sends
   // any due ACKs or updates the ACK alarm once for the batch. |connection| may
-  // be nullptr; if non-null, it must outlive the ScopedAckDeferrer.
+  // be nullptr or destroyed while ScopedAckDeferrer is in scope.
   class QUICHE_EXPORT ScopedAckDeferrer {
    public:
     explicit ScopedAckDeferrer(QuicConnection* connection);
@@ -1118,8 +1118,12 @@ class QUICHE_EXPORT QuicConnection
     ~ScopedAckDeferrer();
 
    private:
-    QuicConnection* connection_;
-    bool active_;
+    friend class QuicConnection;
+
+    // Non-null iff this is the active deferrer registered with `connection_`.
+    // Cleared by ~QuicConnection() if the connection is destroyed while this
+    // deferrer is in scope.
+    QuicConnection* connection_ = nullptr;
   };
 
   class QUICHE_EXPORT ScopedEncryptionLevelContext {
@@ -2371,6 +2375,10 @@ class QUICHE_EXPORT QuicConnection
   QuicConnectionVisitorInterface* visitor_ = nullptr;
   QuicConnectionDebugVisitor* debug_visitor_ = nullptr;
 
+  // Currently active outermost ScopedAckDeferrer, or nullptr if ACK-only
+  // packets are not being deferred. Not owned.
+  ScopedAckDeferrer* active_ack_deferrer_ = nullptr;
+
   QuicPacketCreator packet_creator_;
 
   // Information about the last received QUIC packet, which may not have been
@@ -2678,7 +2686,6 @@ class QUICHE_EXPORT QuicConnection
   // Set by the client-only DAOP connection option, or by QuicDispatcher on the
   // server when the client sends the SDAO connection option.
   bool allow_deferring_ack_only_packets_ : 1 = false;
-  bool defer_ack_only_packets_ : 1 = false;
   bool unify_peer_address_and_path_validation_ : 1 =
       GetQuicReloadableFlag(quic_unify_peer_address_and_path_validation);
   // True while ProcessUdpPacket() is processing a UDP packet that began with a

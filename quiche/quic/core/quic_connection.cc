@@ -304,6 +304,11 @@ void QuicConnection::InstallInitialCrypters(QuicConnectionId connection_id) {
 
 QuicConnection::~QuicConnection() {
   QUICHE_DCHECK_GE(stats_.max_egress_mtu, long_term_mtu_);
+  if (active_ack_deferrer_ != nullptr) {
+    QUICHE_DCHECK_EQ(active_ack_deferrer_->connection_, this);
+    active_ack_deferrer_->connection_ = nullptr;
+    active_ack_deferrer_ = nullptr;
+  }
   if (owns_writer_) {
     delete writer_;
   }
@@ -3079,7 +3084,7 @@ void QuicConnection::OnCanWrite() {
     const QuicTime ack_timeout =
         uber_received_packet_manager_.GetEarliestAckTimeout();
     // ScopedAckDeferrer sends due ACKs when it goes out of scope.
-    if (!defer_ack_only_packets_ && ack_timeout.IsInitialized() &&
+    if (active_ack_deferrer_ == nullptr && ack_timeout.IsInitialized() &&
         ack_timeout <= clock_->ApproximateNow()) {
       // Send an ACK now because either 1) we were write blocked when we last
       // tried to send an ACK, or 2) both ack alarm and send alarm were set to
@@ -3093,7 +3098,7 @@ void QuicConnection::OnCanWrite() {
     const QuicTime ack_timeout =
         uber_received_packet_manager_.GetEarliestAckTimeout();
     // ScopedAckDeferrer sends due ACKs when it goes out of scope.
-    if (!defer_ack_only_packets_ && ack_timeout.IsInitialized() &&
+    if (active_ack_deferrer_ == nullptr && ack_timeout.IsInitialized() &&
         ack_timeout <= clock_->ApproximateNow()) {
       // Send an ACK now because either 1) we were write blocked when we last
       // tried to send an ACK, or 2) both ack alarm and send alarm were set to
@@ -5270,7 +5275,7 @@ QuicConnection::ScopedPacketFlusher::~ScopedPacketFlusher() {
 
   if (active_) {
     // ScopedAckDeferrer handles pending ACKs when it goes out of scope.
-    if (!connection_->defer_ack_only_packets_) {
+    if (connection_->active_ack_deferrer_ == nullptr) {
       const QuicTime ack_timeout =
           connection_->uber_received_packet_manager_.GetEarliestAckTimeout();
       if (ack_timeout.IsInitialized()) {
@@ -5364,33 +5369,35 @@ QuicConnection::ScopedPacketFlusher::~ScopedPacketFlusher() {
                    !connection_->packet_creator_.PacketFlusherAttached());
 }
 
-QuicConnection::ScopedAckDeferrer::ScopedAckDeferrer(QuicConnection* connection)
-    : connection_(connection), active_(false) {
-  if (connection_ == nullptr || !connection_->connected() ||
-      !connection_->SupportsMultiplePacketNumberSpaces() ||
-      !connection_->allow_deferring_ack_only_packets_) {
+QuicConnection::ScopedAckDeferrer::ScopedAckDeferrer(
+    QuicConnection* connection) {
+  if (connection == nullptr || !connection->connected() ||
+      !connection->SupportsMultiplePacketNumberSpaces() ||
+      !connection->allow_deferring_ack_only_packets_ ||
+      connection->active_ack_deferrer_ != nullptr) {
     return;
   }
-  if (!connection_->defer_ack_only_packets_) {
-    active_ = true;
-    connection_->defer_ack_only_packets_ = true;
-  }
+  connection_ = connection;
+  connection_->active_ack_deferrer_ = this;
 }
 
 QuicConnection::ScopedAckDeferrer::~ScopedAckDeferrer() {
-  if (!active_) {
+  if (connection_ == nullptr) {
     return;
   }
-  connection_->defer_ack_only_packets_ = false;
-  if (!connection_->connected() ||
-      connection_->packet_creator_.PacketFlusherAttached() ||
-      !connection_->uber_received_packet_manager_.GetEarliestAckTimeout()
+  QUICHE_DCHECK_EQ(connection_->active_ack_deferrer_, this);
+  QuicConnection* connection = connection_;
+  connection_->active_ack_deferrer_ = nullptr;
+  connection_ = nullptr;
+  if (!connection->connected() ||
+      connection->packet_creator_.PacketFlusherAttached() ||
+      !connection->uber_received_packet_manager_.GetEarliestAckTimeout()
            .IsInitialized()) {
     return;
   }
   // Now that deferral has ended, ~ScopedPacketFlusher() sends any due ACKs or
   // updates the ACK alarm for the whole batch.
-  ScopedPacketFlusher flusher(connection_);
+  ScopedPacketFlusher flusher(connection);
 }
 
 QuicConnection::ScopedEncryptionLevelContext::ScopedEncryptionLevelContext(
@@ -6382,7 +6389,7 @@ bool QuicConnection::ShouldClientSuppressInitialAck() const {
 
 void QuicConnection::MaybeSendPendingHandshakeAcks() {
   if (!connected_ || !send_acks_after_on_can_write_ || IsHandshakeConfirmed() ||
-      defer_ack_only_packets_) {
+      active_ack_deferrer_ != nullptr) {
     return;
   }
   QUIC_CODE_COUNT_N(quic_saow_handshake_acks, 1, 4);

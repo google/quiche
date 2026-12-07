@@ -1625,6 +1625,59 @@ class QuicConnectionTest : public QuicTestWithParam<TestParams> {
     connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
   }
 
+  // Bundles a standalone TestConnection with its own alarm factory and packet
+  // writer so tests can destroy the connection mid-test.
+  class DestroyableConnection {
+   public:
+    explicit DestroyableConnection(QuicConnectionTest* test)
+        : test_(test),
+          writer_(test->version(), &test->clock_, Perspective::IS_CLIENT),
+          connection_(std::make_unique<TestConnection>(
+              test->connection_id_, kSelfAddress, kPeerAddress,
+              test->helper_.get(), &alarm_factory_, &writer_,
+              Perspective::IS_CLIENT, test->version(),
+              test->connection_id_generator_)) {
+      connection_->set_defer_send_in_response_to_packets(
+          test->GetParam().ack_response == AckResponse::kDefer);
+      connection_->InstallInitialCrypters(test->connection_id_);
+      connection_->InstallDecrypter(
+          ENCRYPTION_FORWARD_SECURE,
+          std::make_unique<StrictTaggingDecrypter>(ENCRYPTION_FORWARD_SECURE));
+      connection_->set_visitor(&test->visitor_);
+      connection_->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+      connection_->OnHandshakeComplete();
+      QuicConnectionPeer::SetAllowDeferringAckOnlyPackets(connection_.get(),
+                                                          true);
+    }
+    DestroyableConnection(const DestroyableConnection&) = delete;
+    DestroyableConnection& operator=(const DestroyableConnection&) = delete;
+
+    TestConnection* connection() { return connection_.get(); }
+    const TestPacketWriter& writer() const { return writer_; }
+    void Destroy() { connection_.reset(); }
+
+    void ProcessDataPacket(uint64_t packet_number) {
+      std::unique_ptr<QuicPacket> packet(
+          test_->ConstructDataPacket(packet_number, /*has_stop_waiting=*/false,
+                                     ENCRYPTION_FORWARD_SECURE));
+      char buffer[kMaxOutgoingPacketSize];
+      test_->peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+      size_t encrypted_length = test_->peer_framer_.EncryptPayload(
+          ENCRYPTION_FORWARD_SECURE, QuicPacketNumber(packet_number), *packet,
+          buffer, kMaxOutgoingPacketSize);
+      connection_->ProcessUdpPacket(
+          kSelfAddress, kPeerAddress,
+          QuicReceivedPacket(buffer, encrypted_length, test_->clock_.Now(),
+                             false));
+    }
+
+   private:
+    QuicConnectionTest* test_;
+    TestAlarmFactory alarm_factory_;
+    TestPacketWriter writer_;
+    std::unique_ptr<TestConnection> connection_;
+  };
+
   void TestClientRetryHandling(bool invalid_retry_tag,
                                bool missing_original_id_in_config,
                                bool wrong_original_id_in_config,
@@ -21766,6 +21819,62 @@ TEST_P(QuicConnectionTest, ScopedAckDeferrerHandlesConnectionCloseMidBatch) {
   // Exiting ScopedAckDeferrer after CloseConnection must not send any extra
   // packets.
   EXPECT_EQ(packets_after_close, writer_->packets_write_attempts());
+}
+
+TEST_P(QuicConnectionTest,
+       ScopedAckDeferrerHandlesConnectionDestroyedMidBatch) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  DestroyableConnection local(this);
+  EXPECT_CALL(visitor_, GetHandshakeState())
+      .WillRepeatedly(Return(HANDSHAKE_CONFIRMED));
+  EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(2);
+
+  {
+    QuicConnection::ScopedAckDeferrer outer_deferrer(local.connection());
+    {
+      QuicConnection::ScopedAckDeferrer inner_deferrer(local.connection());
+      local.ProcessDataPacket(1);
+      local.ProcessDataPacket(2);
+      EXPECT_EQ(0u, local.writer().packets_write_attempts());
+      local.Destroy();
+    }
+  }
+
+  // Exiting ScopedAckDeferrer after ~QuicConnection() must not dereference the
+  // destroyed connection or send any packets.
+  EXPECT_EQ(0u, local.writer().packets_write_attempts());
+}
+
+TEST_P(QuicConnectionTest,
+       ScopedAckDeferrerHandlesConnectionClosedAndDestroyedMidBatch) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  DestroyableConnection local(this);
+  EXPECT_CALL(visitor_, GetHandshakeState())
+      .WillRepeatedly(Return(HANDSHAKE_CONFIRMED));
+  EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(2);
+  EXPECT_CALL(visitor_,
+              OnConnectionClosed(_, ConnectionCloseSource::FROM_SELF));
+
+  size_t packets_after_close = 0;
+  {
+    QuicConnection::ScopedAckDeferrer ack_deferrer(local.connection());
+    local.ProcessDataPacket(1);
+    local.ProcessDataPacket(2);
+    EXPECT_EQ(0u, local.writer().packets_write_attempts());
+    local.connection()->CloseConnection(
+        QUIC_NO_ERROR, "closing mid-batch",
+        ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+    packets_after_close = local.writer().packets_write_attempts();
+    EXPECT_GE(packets_after_close, 1u);
+    EXPECT_FALSE(local.writer().connection_close_frames().empty());
+    local.Destroy();
+  }
+
+  EXPECT_EQ(packets_after_close, local.writer().packets_write_attempts());
 }
 
 TEST_P(QuicConnectionTest, ScopedAckDeferrerEnabledByClientConnectionOption) {
