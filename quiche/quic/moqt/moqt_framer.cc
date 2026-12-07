@@ -161,16 +161,18 @@ class WireTrackNamespace {
   WireTrackNamespace(const TrackNamespace& name) : namespace_(name) {}
 
   size_t GetLengthOnWire() {
-    absl::FixedArray<absl::string_view> tuple(namespace_.tuple().begin(),
-                                              namespace_.tuple().end());
+    absl::FixedArray<absl::string_view> tuple(namespace_.number_of_elements());
+    std::copy(namespace_.tuple().begin(), namespace_.tuple().end(),
+              tuple.begin());
     return quiche::ComputeLengthOnWire(
         WireMoqVarInt(namespace_.number_of_elements()),
         WireSpan<WireStringWithMoqVarIntLength, absl::string_view>(
             absl::MakeSpan(tuple)));
   }
   absl::Status SerializeIntoWriter(quiche::QuicheDataWriter& writer) {
-    absl::FixedArray<absl::string_view> tuple(namespace_.tuple().begin(),
-                                              namespace_.tuple().end());
+    absl::FixedArray<absl::string_view> tuple(namespace_.number_of_elements());
+    std::copy(namespace_.tuple().begin(), namespace_.tuple().end(),
+              tuple.begin());
     return quiche::SerializeIntoWriter(
         writer, WireMoqVarInt(namespace_.number_of_elements()),
         WireSpan<WireStringWithMoqVarIntLength, absl::string_view>(
