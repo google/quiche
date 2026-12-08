@@ -1576,9 +1576,12 @@ size_t BalsaFrame::ProcessInput(const char* input, size_t size) {
             ++current;
 
             if (framing_found != kValidTerm1) {
-              QUICHE_CODE_COUNT(
-                  chunked_body_does_not_end_with_crlf_crlf_detected);
-              protocol_defects_.chunked_body_does_not_end_with_crlf_crlf = true;
+              if (!protocol_defects_.chunked_body_does_not_end_with_crlf_crlf) {
+                protocol_defects_.chunked_body_does_not_end_with_crlf_crlf =
+                    true;
+                QUICHE_CODE_COUNT(
+                    chunked_body_does_not_end_with_crlf_crlf_detected);
+              }
               if (http_validation_policy()
                       .require_chunked_body_end_with_crlf_crlf) {
                 QUICHE_CODE_COUNT(
@@ -1647,7 +1650,8 @@ size_t BalsaFrame::ProcessInput(const char* input, size_t size) {
               start_of_trailer_line_ = trailer_length_;
             }
           }
-          if (HeaderFramingFound(c) != 0) {
+          const int32_t framing_found = HeaderFramingFound(c);
+          if (framing_found != 0) {
             parse_state_ = BalsaFrameEnums::MESSAGE_FULLY_READ;
             if (trailers_ != nullptr) {
               trailers_->WriteFromFramer(on_entry, current - on_entry);
