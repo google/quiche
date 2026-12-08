@@ -42,7 +42,7 @@ bool LoadBalancerDecoder::GetServerId(const QuicConnectionId& connection_id,
   if (!config_id.has_value()) {
     return false;
   }
-  std::optional<LoadBalancerConfig> config = config_[*config_id];
+  const std::optional<LoadBalancerConfig>& config = config_[*config_id];
   if (!config.has_value()) {
     return false;
   }
