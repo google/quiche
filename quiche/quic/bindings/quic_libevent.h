@@ -113,6 +113,7 @@ class QUICHE_EXPORT LibeventQuicEventLoop : public QuicEventLoop {
 
   RegistrationMap registration_map_;
   std::unique_ptr<event, LibeventEventDeleter> artifical_event_timer_;
+  std::unique_ptr<event, LibeventEventDeleter> run_once_timeout_timer_;
   absl::flat_hash_set<QuicUdpSocketFd> fds_with_artifical_events_;
 };
 

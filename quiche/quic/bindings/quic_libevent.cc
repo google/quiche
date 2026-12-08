@@ -4,6 +4,8 @@
 
 #include "quiche/quic/bindings/quic_libevent.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -70,7 +72,9 @@ LibeventQuicEventLoop::LibeventQuicEventLoop(event_base* base, QuicClock* clock)
             auto* self = reinterpret_cast<LibeventQuicEventLoop*>(arg);
             self->ActivateArtificialEvents();
           },
-          this)) {
+          this)),
+      run_once_timeout_timer_(evtimer_new(
+          base_, [](evutil_socket_t, LibeventEventMask, void*) {}, nullptr)) {
   QUICHE_CHECK_LE(sizeof(event), event_get_struct_event_size())
       << "libevent ABI mismatch: sizeof(event) is bigger than the one QUICHE "
          "has been compiled with";
@@ -139,10 +143,18 @@ void LibeventQuicEventLoop::ActivateArtificialEvents() {
 }
 
 void LibeventQuicEventLoop::RunEventLoopOnce(QuicTime::Delta default_timeout) {
-  timeval timeout =
-      absl::ToTimeval(absl::Microseconds(default_timeout.ToMicroseconds()));
-  event_base_loopexit(base_, &timeout);
-  event_base_loop(base_, EVLOOP_ONCE);
+  int flags = EVLOOP_ONCE;
+  if (default_timeout.IsInfinite()) {
+    flags |= EVLOOP_NO_EXIT_ON_EMPTY;
+  } else {
+    timeval timeout = absl::ToTimeval(absl::Microseconds(
+        std::max<int64_t>(0, default_timeout.ToMicroseconds())));
+    evtimer_add(run_once_timeout_timer_.get(), &timeout);
+  }
+  event_base_loop(base_, flags);
+  if (!default_timeout.IsInfinite()) {
+    evtimer_del(run_once_timeout_timer_.get());
+  }
 }
 
 void LibeventQuicEventLoop::WakeUp() {

@@ -10,13 +10,21 @@
 #include "absl/memory/memory.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "event2/event.h"
 #include "quiche/quic/core/quic_alarm.h"
 #include "quiche/quic/core/quic_default_clock.h"
+#include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/platform/api/quic_test.h"
 #include "quiche/quic/platform/api/quic_thread.h"
 
 namespace quic::test {
 namespace {
+
+class NoOpAlarmDelegate : public QuicAlarm::Delegate {
+ public:
+  QuicConnectionContext* GetConnectionContext() override { return nullptr; }
+  void OnAlarm() override {}
+};
 
 class FailureAlarmDelegate : public QuicAlarm::Delegate {
  public:
@@ -61,6 +69,54 @@ TEST(QuicLibeventTest, WakeUpFromAnotherThread) {
   LoopBreakThread thread(event_loop);
   thread.Start();
   event_loop->RunEventLoopOnce(QuicTime::Delta::FromSeconds(5 * 60));
+  EXPECT_TRUE(thread.loop_broken().load());
+  thread.Join();
+}
+
+TEST(QuicLibeventTest, RunEventLoopOnceDoesNotLeakTimers) {
+  QuicClock* clock = QuicDefaultClock::Get();
+  auto event_loop_owned = QuicLibeventEventLoopFactory::Get()->Create(clock);
+  LibeventQuicEventLoop* event_loop =
+      static_cast<LibeventQuicEventLoop*>(event_loop_owned.get());
+  std::unique_ptr<QuicAlarmFactory> alarm_factory =
+      event_loop->CreateAlarmFactory();
+  std::unique_ptr<QuicAlarm> wake_alarm =
+      absl::WrapUnique(alarm_factory->CreateAlarm(new NoOpAlarmDelegate()));
+
+  const int initial_events =
+      event_base_get_num_events(event_loop->base(), EVENT_BASE_COUNT_ADDED);
+  for (int i = 0; i < 100; ++i) {
+    wake_alarm->Set(clock->Now());
+    event_loop->RunEventLoopOnce(QuicTime::Delta::FromSeconds(60));
+  }
+  EXPECT_EQ(
+      event_base_get_num_events(event_loop->base(), EVENT_BASE_COUNT_ADDED),
+      initial_events);
+
+  for (int i = 0; i < 100; ++i) {
+    wake_alarm->Set(clock->Now());
+    event_loop->RunEventLoopOnce(QuicTime::Delta::Infinite());
+  }
+  EXPECT_EQ(
+      event_base_get_num_events(event_loop->base(), EVENT_BASE_COUNT_ADDED),
+      initial_events);
+
+  // Verify normal finite timeout expiry also cleans up the timer.
+  event_loop->RunEventLoopOnce(QuicTime::Delta::FromMilliseconds(10));
+  EXPECT_EQ(
+      event_base_get_num_events(event_loop->base(), EVENT_BASE_COUNT_ADDED),
+      initial_events);
+}
+
+TEST(QuicLibeventTest, WakeUpFromAnotherThreadWithInfiniteTimeout) {
+  QuicClock* clock = QuicDefaultClock::Get();
+  auto event_loop_owned = QuicLibeventEventLoopFactory::Get()->Create(clock);
+  LibeventQuicEventLoop* event_loop =
+      static_cast<LibeventQuicEventLoop*>(event_loop_owned.get());
+
+  LoopBreakThread thread(event_loop);
+  thread.Start();
+  event_loop->RunEventLoopOnce(QuicTime::Delta::Infinite());
   EXPECT_TRUE(thread.loop_broken().load());
   thread.Join();
 }
