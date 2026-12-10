@@ -141,6 +141,11 @@ class QUICHE_EXPORT QuicReceivedPacketManager {
     local_max_ack_delay_ = local_max_ack_delay;
   }
 
+  // Sets local_max_ack_delay_ if no ACK has been sent yet, and tightens any
+  // already-armed ack_timeout_ (relative to time_largest_observed_ and now)
+  // so an earlier deadline is never delayed.
+  void SetInitialMaxAckDelay(QuicTime::Delta local_max_ack_delay, QuicTime now);
+
   QuicTime ack_timeout() const { return ack_timeout_; }
 
   void OnAckFrequencyFrame(const QuicAckFrequencyFrame& frame);

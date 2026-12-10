@@ -656,6 +656,20 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
       config.HasClientRequestedIndependentOption(kFPUP, perspective_)) {
     fast_pto_on_undecryptable_packet_ = true;
   }
+  if (GetQuicReloadableFlag(quic_delay_and_unpad_initial_acks) &&
+      !delay_and_unpad_initial_acks_ && version().IsIetfQuic() &&
+      config.HasClientSentConnectionOption(kDUIA, perspective_)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_delay_and_unpad_initial_acks, 1, 4);
+    delay_and_unpad_initial_acks_ = true;
+    uber_received_packet_manager_.EnableDelayAndUnpadInitialAcks(
+        perspective_, clock_->ApproximateNow());
+    const QuicTime ack_timeout =
+        uber_received_packet_manager_.GetEarliestAckTimeout();
+    if (ack_alarm().IsSet() && ack_timeout.IsInitialized() &&
+        ack_timeout < ack_alarm().deadline()) {
+      ack_alarm().Update(ack_timeout, kAlarmGranularity);
+    }
+  }
 
   if (config.HasClientRequestedIndependentOption(kINVC, perspective_)) {
     send_connection_close_for_invalid_version_ = true;
@@ -1317,8 +1331,14 @@ void QuicConnection::OnDecryptedPacket(size_t /*length*/,
     default_path_.validated = true;
     stats_.address_validated_via_decrypting_packet = true;
   }
-  idle_network_detector_.OnPacketReceived(
-      last_received_packet_info_.receipt_time);
+  if (ShouldIgnoreLastPacketForIdleTimeout()) {
+    // Do not extend the idle timeout on Initial packets smaller than 1200
+    // bytes (such as unpadded server Initial ACKs).
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_delay_and_unpad_initial_acks, 3, 4);
+  } else {
+    idle_network_detector_.OnPacketReceived(
+        last_received_packet_info_.receipt_time);
+  }
   if (pending_scone_report_.has_value()) {
     QUICHE_DCHECK(parse_scone_packets_);
     visitor_->OnSconePacket(*pending_scone_report_);
@@ -1656,7 +1676,9 @@ bool QuicConnection::OnAckFrameStart(QuicPacketNumber largest_acked,
   processing_ack_frame_ = true;
   sent_packet_manager_.OnAckFrameStart(
       largest_acked, ack_delay_time,
-      idle_network_detector_.time_of_last_received_packet());
+      ShouldIgnoreLastPacketForIdleTimeout()
+          ? last_received_packet_info_.receipt_time
+          : idle_network_detector_.time_of_last_received_packet());
   return true;
 }
 
@@ -1717,7 +1739,9 @@ bool QuicConnection::OnAckFrameEnd(
   const bool zero_rtt_packet_was_acked =
       sent_packet_manager_.zero_rtt_packet_acked();
   const AckResult ack_result = sent_packet_manager_.OnAckFrameEnd(
-      idle_network_detector_.time_of_last_received_packet(),
+      ShouldIgnoreLastPacketForIdleTimeout()
+          ? last_received_packet_info_.receipt_time
+          : idle_network_detector_.time_of_last_received_packet(),
       last_received_packet_info_.header.packet_number,
       last_received_packet_info_.decrypted_level, ecn_counts);
   if (ack_result != PACKETS_NEWLY_ACKED &&
@@ -6338,8 +6362,19 @@ void QuicConnection::SendAllPendingAcks() {
     return;
   }
   const QuicTime now = clock_->ApproximateNow();
-  for (PacketNumberSpace space :
-       {INITIAL_DATA, HANDSHAKE_DATA, APPLICATION_DATA}) {
+  // On clients with delay_and_unpad_initial_acks_, process HANDSHAKE_DATA
+  // before INITIAL_DATA so an INITIAL ACK is only suppressed after a HANDSHAKE
+  // packet has actually been sent or queued (and not if flushing fails).
+  const std::array<PacketNumberSpace, 3> spaces =
+      (delay_and_unpad_initial_acks_ && perspective_ == Perspective::IS_CLIENT)
+          ? std::array<PacketNumberSpace, 3>{HANDSHAKE_DATA, INITIAL_DATA,
+                                             APPLICATION_DATA}
+          : std::array<PacketNumberSpace, 3>{INITIAL_DATA, HANDSHAKE_DATA,
+                                             APPLICATION_DATA};
+  for (PacketNumberSpace space : spaces) {
+    if (delay_and_unpad_initial_acks_ && !connected_) {
+      break;
+    }
     const QuicTime ack_timeout =
         uber_received_packet_manager_.GetAckTimeout(space);
     if (!ack_timeout.IsInitialized()) {
@@ -6347,6 +6382,12 @@ void QuicConnection::SendAllPendingAcks() {
     }
     if (!framer_.HasAnEncrypterForSpace(space)) {
       // The key has been dropped.
+      continue;
+    }
+    if (space == INITIAL_DATA && delay_and_unpad_initial_acks_ &&
+        ShouldClientSuppressInitialAck()) {
+      QUIC_RELOADABLE_FLAG_COUNT_N(quic_delay_and_unpad_initial_acks, 2, 4);
+      uber_received_packet_manager_.ResetAckStates(ENCRYPTION_INITIAL);
       continue;
     }
     if (ack_timeout > now && ack_timeout > earliest_ack_timeout) {
@@ -6647,7 +6688,7 @@ bool QuicConnection::FlushCoalescedPacket() {
   char buffer[kMaxOutgoingPacketSize];
   const size_t length = packet_creator_.SerializeCoalescedPacket(
       coalesced_packet_, buffer, coalesced_packet_.max_packet_length(),
-      coalesce_ping_with_last_packet_);
+      coalesce_ping_with_last_packet_, delay_and_unpad_initial_acks_);
   if (length == 0) {
     if (connected_) {
       CloseConnection(QUIC_FAILED_TO_SERIALIZE_PACKET,

@@ -1201,7 +1201,8 @@ size_t QuicPacketCreator::BuildConnectivityProbingPacket(
 
 size_t QuicPacketCreator::SerializeCoalescedPacket(
     const QuicCoalescedPacket& coalesced, char* buffer, size_t buffer_len,
-    bool allow_unpadded_server_initial) {
+    bool allow_unpadded_server_initial,
+    bool allow_unpadded_server_initial_ack) {
   if (HasPendingFrames()) {
     QUIC_BUG(quic_bug_10752_18)
         << ENDPOINT << "Try to serialize coalesced packet with pending frames";
@@ -1216,15 +1217,22 @@ size_t QuicPacketCreator::SerializeCoalescedPacket(
   if (coalesced.initial_packet() != nullptr) {
     // Padding coalesced packet containing initial packet to full.
     padding_size = coalesced.max_packet_length() - coalesced.length();
-    if (framer_->perspective() == Perspective::IS_SERVER &&
-        (QuicUtils::ContainsFrameType(
-             coalesced.initial_packet()->retransmittable_frames,
-             CONNECTION_CLOSE_FRAME) ||
-         (allow_unpadded_server_initial && coalesced.NumberOfPackets() > 1 &&
-          coalesced.initial_packet()->has_crypto_handshake == NOT_HANDSHAKE))) {
-      // Do not pad server initial connection close packet or coalesced server
-      // initial packet without CRYPTO frames.
-      padding_size = 0;
+    if (framer_->perspective() == Perspective::IS_SERVER) {
+      if (QuicUtils::ContainsFrameType(
+              coalesced.initial_packet()->retransmittable_frames,
+              CONNECTION_CLOSE_FRAME) ||
+          (allow_unpadded_server_initial && coalesced.NumberOfPackets() > 1 &&
+           coalesced.initial_packet()->has_crypto_handshake == NOT_HANDSHAKE)) {
+        // Do not pad server initial connection close packet or coalesced server
+        // initial packet without CRYPTO frames.
+        padding_size = 0;
+      } else if (allow_unpadded_server_initial_ack &&
+                 coalesced.initial_packet()->retransmittable_frames.empty()) {
+        // Do not pad non-ack-eliciting server initial packets (RFC 9000
+        // Section 14.1).
+        QUIC_RELOADABLE_FLAG_COUNT_N(quic_delay_and_unpad_initial_acks, 4, 4);
+        padding_size = 0;
+      }
     }
     initial_length = ReserializeInitialPacketInCoalescedPacket(
         *coalesced.initial_packet(), padding_size, buffer, buffer_len);

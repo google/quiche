@@ -684,6 +684,90 @@ TEST_F(UberReceivedPacketManagerTest,
                                                 kernel_t2, expected_basis))));
 }
 
+TEST_F(UberReceivedPacketManagerTest, EnableDelayAndUnpadInitialAcks) {
+  constexpr QuicTime::Delta kThreeMs = QuicTime::Delta::FromMilliseconds(3);
+  for (Perspective perspective :
+       {Perspective::IS_SERVER, Perspective::IS_CLIENT}) {
+    CreateManagerWithMultiplePacketNumberSpaces(perspective);
+    manager_->EnableDelayAndUnpadInitialAcks(perspective,
+                                             clock_.ApproximateNow());
+
+    RecordPacketReceipt(ENCRYPTION_INITIAL, 1);
+    MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_INITIAL, 1);
+    EXPECT_TRUE(HasPendingAck());
+    CheckAckTimeout(clock_.ApproximateNow() + kThreeMs);
+
+    // Send the first Initial ACK.
+    clock_.AdvanceTime(kThreeMs);
+    CheckAckTimeout(clock_.ApproximateNow());
+    EXPECT_FALSE(HasPendingAck());
+
+    // Calling EnableDelayAndUnpadInitialAcks again after sending an Initial ACK
+    // must not override the 1ms post-first-ACK delay.
+    manager_->EnableDelayAndUnpadInitialAcks(perspective,
+                                             clock_.ApproximateNow());
+
+    // Subsequent Initial ACKs reset to kAlarmGranularity (1ms).
+    RecordPacketReceipt(ENCRYPTION_INITIAL, 2);
+    MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_INITIAL, 2);
+    EXPECT_TRUE(HasPendingAck());
+    CheckAckTimeout(clock_.ApproximateNow() + kAlarmGranularity);
+    clock_.AdvanceTime(kAlarmGranularity);
+    CheckAckTimeout(clock_.ApproximateNow());
+    EXPECT_FALSE(HasPendingAck());
+  }
+
+  // Clamps an already-armed 25ms server Initial ACK timeout down to 3ms from
+  // receipt time (or `now` if more than 3ms have already elapsed).
+  CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_SERVER);
+  const QuicTime t0 = clock_.ApproximateNow();
+  RecordPacketReceipt(ENCRYPTION_INITIAL, 1, t0);
+  MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_INITIAL, 1);
+  CheckAckTimeout(t0 + kDelayedAckTime);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  manager_->EnableDelayAndUnpadInitialAcks(Perspective::IS_SERVER,
+                                           clock_.ApproximateNow());
+  CheckAckTimeout(t0 + kThreeMs);
+
+  CreateManagerWithMultiplePacketNumberSpaces(Perspective::IS_SERVER);
+  RecordPacketReceipt(ENCRYPTION_INITIAL, 1, clock_.ApproximateNow());
+  MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_INITIAL, 1);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  manager_->EnableDelayAndUnpadInitialAcks(Perspective::IS_SERVER,
+                                           clock_.ApproximateNow());
+  CheckAckTimeout(clock_.ApproximateNow());
+}
+
+TEST_F(UberReceivedPacketManagerTest,
+       ClientCapsHandshakeAckTimeoutAtInitialAckTimeout) {
+  constexpr QuicTime::Delta kThreeMs = QuicTime::Delta::FromMilliseconds(3);
+  for (Perspective perspective :
+       {Perspective::IS_CLIENT, Perspective::IS_SERVER}) {
+    CreateManagerWithMultiplePacketNumberSpaces(perspective);
+    manager_->EnableDelayAndUnpadInitialAcks(perspective,
+                                             clock_.ApproximateNow());
+
+    const QuicTime t0 = clock_.ApproximateNow();
+    RecordPacketReceipt(ENCRYPTION_INITIAL, 1, t0);
+    MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_INITIAL, 1);
+    EXPECT_EQ(t0 + kThreeMs, manager_->GetAckTimeout(INITIAL_DATA));
+    EXPECT_EQ(QuicTime::Zero(), manager_->GetAckTimeout(HANDSHAKE_DATA));
+
+    // Receive a Handshake packet 2.5ms later: its raw timeout is t0 + 3.5ms.
+    // On clients, GetAckTimeout(HANDSHAKE_DATA) is capped at t0 + 3ms so
+    // Handshake ACK is due no later than the Initial ACK.
+    clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(2500));
+    RecordPacketReceipt(ENCRYPTION_HANDSHAKE, 1, clock_.ApproximateNow());
+    MaybeUpdateAckTimeout(kInstigateAck, ENCRYPTION_HANDSHAKE, 1);
+    const QuicTime expected_handshake_timeout =
+        perspective == Perspective::IS_CLIENT
+            ? t0 + kThreeMs
+            : clock_.ApproximateNow() + kAlarmGranularity;
+    EXPECT_EQ(expected_handshake_timeout,
+              manager_->GetAckTimeout(HANDSHAKE_DATA));
+  }
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

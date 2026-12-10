@@ -84,6 +84,12 @@ class QUICHE_EXPORT UberReceivedPacketManager {
 
   void set_ack_frequency(size_t new_value);
 
+  // Enables DUIA Initial/Handshake ACK timing in IETF QUIC: sets the initial
+  // INITIAL_DATA max ACK delay to 3ms (clamping any already-armed INITIAL_DATA
+  // ACK timeout relative to `now`) and, on clients, ensures a pending
+  // HANDSHAKE_DATA ACK is due no later than a pending INITIAL_DATA ACK.
+  void EnableDelayAndUnpadInitialAcks(Perspective perspective, QuicTime now);
+
   bool is_ietf_quic() const { return is_ietf_quic_; }
 
   // For logging purposes.
@@ -106,6 +112,10 @@ class QUICHE_EXPORT UberReceivedPacketManager {
   QuicReceivedPacketManager received_packet_managers_[NUM_PACKET_NUMBER_SPACES];
 
   const bool is_ietf_quic_;
+  // If true, GetAckTimeout(HANDSHAKE_DATA) is capped at the INITIAL_DATA ACK
+  // timeout when both are initialized so clients prefer sending a Handshake ACK
+  // over a padded Initial ACK.
+  bool prefer_handshake_ack_ = false;
 };
 
 }  // namespace quic

@@ -23516,6 +23516,562 @@ TEST_P(QuicConnectionTest,
   EXPECT_EQ(0u, connection_.sent_packet_manager().GetConsecutivePtoCount());
 }
 
+struct InitialAckTestFixture {
+  InitialAckTestFixture(Perspective perspective, ParsedQuicVersion version,
+                        QuicConnectionId cid, TestConnectionHelper* helper,
+                        TestAlarmFactory* alarm_factory, MockClock* clock,
+                        MockConnectionIdGenerator& cid_gen,
+                        MockQuicConnectionVisitor* visitor,
+                        const QuicTagVector& client_options = {})
+      : perspective(perspective),
+        cid(cid),
+        clock(clock),
+        writer(version, clock, perspective),
+        conn(cid, kSelfAddress, kPeerAddress, helper, alarm_factory, &writer,
+             perspective, version, cid_gen),
+        peer_framer(ParsedQuicVersionVector{version}, clock->Now(),
+                    perspective == Perspective::IS_SERVER
+                        ? Perspective::IS_CLIENT
+                        : Perspective::IS_SERVER,
+                    kQuicDefaultConnectionIdLength) {
+    conn.set_visitor(visitor);
+    conn.SetMaxPacketLength(kDefaultMaxPacketSize);
+    peer_framer.SetInitialObfuscators(cid);
+    if (!client_options.empty()) {
+      ApplyClientOptions(client_options);
+    }
+  }
+
+  void ApplyClientOptions(const QuicTagVector& options) {
+    QuicConfig config;
+    if (perspective == Perspective::IS_SERVER) {
+      QuicConfigPeer::SetReceivedConnectionOptions(&config, options);
+    } else {
+      config.SetConnectionOptionsToSend(options);
+    }
+    conn.SetFromConfig(config);
+  }
+
+  void InstallHandshakeCrypters(bool install_conn_decrypter = true) {
+    conn.SetEncrypter(ENCRYPTION_HANDSHAKE,
+                      std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+    if (install_conn_decrypter) {
+      conn.InstallDecrypter(
+          ENCRYPTION_HANDSHAKE,
+          std::make_unique<StrictTaggingDecrypter>(ENCRYPTION_HANDSHAKE));
+    }
+    writer.framer()->framer()->InstallDecrypter(
+        ENCRYPTION_HANDSHAKE,
+        std::make_unique<StrictTaggingDecrypter>(ENCRYPTION_HANDSHAKE));
+    peer_framer.SetEncrypter(
+        ENCRYPTION_HANDSHAKE,
+        std::make_unique<TaggingEncrypter>(ENCRYPTION_HANDSHAKE));
+  }
+
+  size_t ReceiveFrames(uint64_t pn, EncryptionLevel level,
+                       const QuicFrames& frames) {
+    QuicPacketHeader header;
+    header.version_flag = true;
+    header.form = IETF_QUIC_LONG_HEADER_PACKET;
+    header.long_packet_type = EncryptionlevelToLongHeaderType(level);
+    header.length_length = quiche::VARIABLE_LENGTH_INTEGER_LENGTH_2;
+    if (level == ENCRYPTION_INITIAL) {
+      header.retry_token_length_length =
+          quiche::VARIABLE_LENGTH_INTEGER_LENGTH_1;
+    }
+    if (peer_framer.perspective() == Perspective::IS_SERVER) {
+      header.source_connection_id = cid;
+      header.source_connection_id_included = CONNECTION_ID_PRESENT;
+      header.destination_connection_id_included = CONNECTION_ID_ABSENT;
+    } else {
+      header.destination_connection_id = cid;
+      header.destination_connection_id_included = CONNECTION_ID_PRESENT;
+    }
+    header.packet_number_length = PACKET_1BYTE_PACKET_NUMBER;
+    header.packet_number = QuicPacketNumber(pn);
+    std::unique_ptr<QuicPacket> packet =
+        BuildUnsizedDataPacket(&peer_framer, header, frames);
+    EXPECT_NE(packet, nullptr);
+    char buffer[kMaxOutgoingPacketSize];
+    size_t encrypted_length = peer_framer.EncryptPayload(
+        level, QuicPacketNumber(pn), *packet, buffer, kMaxOutgoingPacketSize);
+    EXPECT_GT(encrypted_length, 0u);
+    conn.ProcessUdpPacket(
+        kSelfAddress, kPeerAddress,
+        QuicReceivedPacket(buffer, encrypted_length, clock->Now(), false));
+    return encrypted_length;
+  }
+
+  size_t ReceiveCryptoPacket(uint64_t pn, EncryptionLevel level,
+                             bool pad_initial = true) {
+    QuicCryptoFrame crypto_frame(level, 0, absl::string_view(data1));
+    QuicFrames frames = {QuicFrame(&crypto_frame)};
+    if (pad_initial && level == ENCRYPTION_INITIAL) {
+      frames.push_back(QuicFrame(QuicPaddingFrame(-1)));
+    }
+    return ReceiveFrames(pn, level, frames);
+  }
+
+  Perspective perspective;
+  QuicConnectionId cid;
+  MockClock* clock;
+  TestPacketWriter writer;
+  TestConnection conn;
+  QuicFramer peer_framer;
+};
+
+TEST_P(QuicConnectionTest, ServerInitialAckDelayAndUnpaddedWhenFlagEnabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_SERVER, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(2);
+
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(clock_.Now() + QuicTime::Delta::FromMilliseconds(3),
+            f.conn.GetAckAlarm()->deadline());
+
+  // Advance 3ms and fire ACK alarm; server sends an unpadded Initial ACK.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(3));
+  f.conn.GetAckAlarm()->Fire();
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_EQ(1u, f.writer.ack_frames().size());
+  EXPECT_LT(f.writer.last_packet_size(), kDefaultMaxPacketSize);
+  EXPECT_LT(f.conn.GetStats().bytes_sent, 200u);
+
+  // Subsequent Initial ACKs reset to kAlarmGranularity (1ms).
+  f.ReceiveCryptoPacket(2, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(clock_.Now() + kAlarmGranularity, f.conn.GetAckAlarm()->deadline());
+
+  // Ack-eliciting server Initial packets (CRYPTO or PING) must still be padded.
+  f.conn.SendCryptoDataWithString("hello", 0);
+  EXPECT_EQ(f.conn.max_packet_length(), f.writer.last_packet_size());
+
+  f.conn.SendControlFrame(QuicFrame(QuicPingFrame()));
+  EXPECT_EQ(f.conn.max_packet_length(), f.writer.last_packet_size());
+
+  // Coalescing an ack-eliciting server Initial PING with a Handshake packet
+  // must still be padded when CPLP is not enabled.
+  f.InstallHandshakeCrypters();
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).Times(1);
+  {
+    QuicConnection::ScopedPacketFlusher flusher(&f.conn);
+    f.conn.SendControlFrame(QuicFrame(QuicPingFrame()));
+    f.conn.SetDefaultEncryptionLevel(ENCRYPTION_HANDSHAKE);
+    f.conn.SendControlFrame(QuicFrame(QuicPingFrame()));
+  }
+  EXPECT_EQ(f.conn.max_packet_length(), f.writer.last_packet_size());
+}
+
+TEST_P(QuicConnectionTest, ServerInitialAckDelayedAndPaddedWhenFlagDisabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_coalesce_ping_with_last_packet, true);
+  struct TestCase {
+    bool flag_enabled;
+    QuicTagVector client_options;
+  };
+  for (const TestCase& tc : std::vector<TestCase>{
+           {false, {kDUIA}},
+           {true, {}},
+           // Enabling CPLP alone must not unpad standalone server Initial ACKs.
+           {false, {kCPLP}},
+       }) {
+    SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, tc.flag_enabled);
+    InitialAckTestFixture f(Perspective::IS_SERVER, version(), connection_id_,
+                            helper_.get(), alarm_factory_.get(), &clock_,
+                            connection_id_generator_, &visitor_,
+                            tc.client_options);
+    EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+
+    f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+    ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+    EXPECT_EQ(clock_.Now() + DefaultDelayedAckTime(),
+              f.conn.GetAckAlarm()->deadline());
+
+    clock_.AdvanceTime(DefaultDelayedAckTime());
+    f.conn.GetAckAlarm()->Fire();
+    EXPECT_EQ(1u, f.writer.packets_write_attempts());
+    EXPECT_EQ(1u, f.writer.ack_frames().size());
+    EXPECT_EQ(f.conn.max_packet_length(), f.writer.last_packet_size());
+  }
+}
+
+TEST_P(QuicConnectionTest,
+       ServerInitialAckAlarmClampedWhenDuiaNegotiatedInOnCryptoFrame) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_SERVER, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_);
+  // OnCryptoFrame runs MaybeUpdateAckTimeout() (arming 25ms) before calling
+  // visitor_->OnCryptoFrame(), where the server parses ClientHello transport
+  // parameters and calls SetFromConfig().
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).WillOnce([&](const QuicCryptoFrame&) {
+    f.ApplyClientOptions({kDUIA});
+  });
+
+  const QuicTime receipt_time = clock_.Now();
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(receipt_time + QuicTime::Delta::FromMilliseconds(3),
+            f.conn.GetAckAlarm()->deadline());
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(3));
+  f.conn.GetAckAlarm()->Fire();
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_LT(f.writer.last_packet_size(), kDefaultMaxPacketSize);
+}
+
+TEST_P(QuicConnectionTest,
+       ServerAlreadyArmedInitialAckAlarmClampedBySetFromConfig) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_SERVER, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_);
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+
+  const QuicTime receipt_time = clock_.Now();
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(receipt_time + DefaultDelayedAckTime(),
+            f.conn.GetAckAlarm()->deadline());
+
+  // Negotiating DUIA after the 25ms alarm is already armed tightens the alarm.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  f.ApplyClientOptions({kDUIA});
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(receipt_time + QuicTime::Delta::FromMilliseconds(3),
+            f.conn.GetAckAlarm()->deadline());
+}
+
+TEST_P(QuicConnectionTest,
+       ClientInitialAckDelayed3msAllowsHandshakeAckToDiscardInitialKeys) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  f.InstallHandshakeCrypters();
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(2);
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).WillOnce([&]() {
+    f.conn.RemoveEncrypter(ENCRYPTION_INITIAL);
+    f.conn.NeuterUnencryptedPackets();
+  });
+
+  // Receive standalone ServerHello in Initial packet at t=0.
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(clock_.Now() + QuicTime::Delta::FromMilliseconds(3),
+            f.conn.GetAckAlarm()->deadline());
+
+  // Handshake packet arrives 1ms later; Handshake ACK is scheduled for t=2ms,
+  // before the Initial ACK deadline at t=3ms.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  f.ReceiveCryptoPacket(1, ENCRYPTION_HANDSHAKE);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(clock_.Now() + kAlarmGranularity, f.conn.GetAckAlarm()->deadline());
+
+  // At t=2ms, client sends only an unpadded Handshake ACK and discards Initial
+  // keys, never sending a padded Initial ACK.
+  clock_.AdvanceTime(kAlarmGranularity);
+  f.conn.GetAckAlarm()->Fire();
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_EQ(HANDSHAKE, f.writer.last_packet_header().long_packet_type);
+  EXPECT_LT(f.writer.last_packet_size(), 200u);
+  EXPECT_FALSE(f.conn.GetAckAlarm()->IsSet());
+}
+
+TEST_P(QuicConnectionTest, ClientPrefersHandshakeAckOverInitialAckWhenBothDue) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  f.InstallHandshakeCrypters();
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(2);
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).WillOnce([&]() {
+    f.conn.RemoveEncrypter(ENCRYPTION_INITIAL);
+    f.conn.NeuterUnencryptedPackets();
+  });
+
+  // Receive ServerHello at t=0 (deadline t=3ms) and Handshake at t=2.5ms
+  // (deadline t=3.5ms > 3ms).
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(2500));
+  f.ReceiveCryptoPacket(1, ENCRYPTION_HANDSHAKE);
+  EXPECT_EQ(0u, f.writer.packets_write_attempts());
+
+  // At t=3.0ms, the Initial ACK deadline fires first, but the client prefers
+  // sending the pending Handshake ACK instead of a padded Initial ACK.
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(500));
+  f.conn.GetAckAlarm()->Fire();
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_EQ(HANDSHAKE, f.writer.last_packet_header().long_packet_type);
+  EXPECT_LT(f.writer.last_packet_size(), 200u);
+  EXPECT_FALSE(f.conn.GetAckAlarm()->IsSet());
+}
+
+TEST_P(QuicConnectionTest,
+       ClientSendsInitialAckBeforeHandshakeAckWhenFlagDisabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, false);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  f.InstallHandshakeCrypters();
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(2);
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).Times(1);
+
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  f.ReceiveCryptoPacket(1, ENCRYPTION_HANDSHAKE);
+  clock_.AdvanceTime(kAlarmGranularity);
+  f.conn.GetAckAlarm()->Fire();
+
+  // Without DUIA, INITIAL_DATA is flushed before HANDSHAKE_DATA.
+  EXPECT_EQ(ENCRYPTION_INITIAL, f.conn.sent_packet_manager()
+                                    .unacked_packets()
+                                    .GetTransmissionInfo(QuicPacketNumber(1))
+                                    .encryption_level);
+  EXPECT_EQ(ENCRYPTION_HANDSHAKE, f.conn.sent_packet_manager()
+                                      .unacked_packets()
+                                      .GetTransmissionInfo(QuicPacketNumber(2))
+                                      .encryption_level);
+}
+
+TEST_P(QuicConnectionTest,
+       ClientSkipsInitialAckWhenHandshakeAlreadySentInFlusher) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  f.InstallHandshakeCrypters(/*install_conn_decrypter=*/false);
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).WillOnce([&]() {
+    f.conn.RemoveEncrypter(ENCRYPTION_INITIAL);
+    f.conn.NeuterUnencryptedPackets();
+  });
+
+  {
+    QuicConnection::ScopedPacketFlusher flusher(&f.conn);
+    f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+    // Advance past the 3ms Initial ACK deadline while a Handshake packet is
+    // written in the same flusher.
+    clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(3));
+    f.conn.SetDefaultEncryptionLevel(ENCRYPTION_HANDSHAKE);
+    f.conn.SendCryptoDataWithString(std::string(1200, 'a'), 0);
+  }
+
+  // Only the Handshake packet is sent; the due Initial ACK is skipped because
+  // Initial keys are discarded on flusher exit.
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_EQ(HANDSHAKE, f.writer.last_packet_header().long_packet_type);
+  EXPECT_FALSE(f.conn.GetAckAlarm()->IsSet());
+}
+
+TEST_P(QuicConnectionTest, ClientInitialAckSentAfter3msIfHandshakeDropped) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+  ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+  EXPECT_EQ(clock_.Now() + QuicTime::Delta::FromMilliseconds(3),
+            f.conn.GetAckAlarm()->deadline());
+
+  // When no Handshake packet arrives, client sends a padded Initial ACK at 3ms.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(3));
+  f.conn.GetAckAlarm()->Fire();
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_EQ(INITIAL, f.writer.last_packet_header().long_packet_type);
+  EXPECT_EQ(kDefaultMaxPacketSize, f.writer.last_packet_size());
+}
+
+TEST_P(QuicConnectionTest, ClientInitialAckSentAt1msWhenFlagDisabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  for (const bool flag_enabled : {false, true}) {
+    SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, flag_enabled);
+    InitialAckTestFixture f(
+        Perspective::IS_CLIENT, version(), connection_id_, helper_.get(),
+        alarm_factory_.get(), &clock_, connection_id_generator_, &visitor_,
+        flag_enabled ? QuicTagVector{} : QuicTagVector{kDUIA});
+    EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+    EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+
+    f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL);
+    ASSERT_TRUE(f.conn.GetAckAlarm()->IsSet());
+    EXPECT_EQ(clock_.Now() + kAlarmGranularity,
+              f.conn.GetAckAlarm()->deadline());
+
+    clock_.AdvanceTime(kAlarmGranularity);
+    f.conn.GetAckAlarm()->Fire();
+    EXPECT_EQ(1u, f.writer.packets_write_attempts());
+    EXPECT_EQ(INITIAL, f.writer.last_packet_header().long_packet_type);
+    EXPECT_EQ(kDefaultMaxPacketSize, f.writer.last_packet_size());
+  }
+}
+
+TEST_P(QuicConnectionTest,
+       SmallInitialPacketDoesNotExtendIdleTimeoutWhenFlagEnabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kDUIA});
+
+  constexpr QuicTime::Delta kHandshakeTimeout =
+      QuicTime::Delta::FromSeconds(10);
+  constexpr QuicTime::Delta kIdleTimeout = QuicTime::Delta::FromSeconds(5);
+  // SetNetworkTimeouts subtracts 1s from idle_timeout on the client.
+  constexpr QuicTime::Delta kEffectiveClientIdleTimeout =
+      kIdleTimeout - QuicTime::Delta::FromSeconds(1);
+  f.conn.SetNetworkTimeouts(kHandshakeTimeout, kIdleTimeout);
+  EXPECT_EQ(clock_.Now() + kEffectiveClientIdleTimeout,
+            f.conn.GetTimeoutAlarm()->deadline());
+
+  // Send a client Initial packet 100ms after creation.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(100));
+  const QuicTime first_send_time = clock_.Now();
+  f.conn.SetDefaultEncryptionLevel(ENCRYPTION_INITIAL);
+  f.conn.SendCryptoDataWithString("chlo", 0, ENCRYPTION_INITIAL);
+  const QuicTime expected_idle_deadline =
+      first_send_time + kEffectiveClientIdleTimeout;
+  EXPECT_EQ(expected_idle_deadline, f.conn.GetTimeoutAlarm()->deadline());
+
+  // Receive an unpadded (<1200B) server Initial ACK 900ms later.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(900));
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  QuicAckFrame ack_frame = InitAckFrame(1);
+  ASSERT_LT(f.ReceiveFrames(1, ENCRYPTION_INITIAL, {QuicFrame(&ack_frame)}),
+            1200u);
+  // Idle timeout must NOT be extended by the <1200B Initial ACK, but RTT must
+  // still be measured using the packet's actual receipt time.
+  EXPECT_EQ(expected_idle_deadline, f.conn.GetTimeoutAlarm()->deadline());
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(900),
+            f.conn.sent_packet_manager().GetRttStats()->latest_rtt());
+
+  // Sending another client Initial packet (e.g. a PTO) must also not extend the
+  // idle timeout since no >=1200B packet has been received.
+  clock_.AdvanceTime(QuicTime::Delta::FromSeconds(1));
+  f.conn.SendCryptoDataWithString("chlo2", 4, ENCRYPTION_INITIAL);
+  EXPECT_EQ(expected_idle_deadline, f.conn.GetTimeoutAlarm()->deadline());
+
+  // Receiving a padded (>=1200B) Initial packet DOES extend the idle timeout.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(500));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(1);
+  ASSERT_GE(f.ReceiveCryptoPacket(2, ENCRYPTION_INITIAL), 1200u);
+  EXPECT_EQ(clock_.Now() + kEffectiveClientIdleTimeout,
+            f.conn.GetTimeoutAlarm()->deadline());
+}
+
+TEST_P(QuicConnectionTest,
+       SmallInitialPacketExtendsIdleTimeoutWhenFlagDisabled) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  for (const bool flag_enabled : {false, true}) {
+    SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, flag_enabled);
+    InitialAckTestFixture f(
+        Perspective::IS_CLIENT, version(), connection_id_, helper_.get(),
+        alarm_factory_.get(), &clock_, connection_id_generator_, &visitor_,
+        flag_enabled ? QuicTagVector{} : QuicTagVector{kDUIA});
+    constexpr QuicTime::Delta kHandshakeTimeout =
+        QuicTime::Delta::FromSeconds(10);
+    constexpr QuicTime::Delta kIdleTimeout = QuicTime::Delta::FromSeconds(5);
+    constexpr QuicTime::Delta kEffectiveClientIdleTimeout =
+        kIdleTimeout - QuicTime::Delta::FromSeconds(1);
+    f.conn.SetNetworkTimeouts(kHandshakeTimeout, kIdleTimeout);
+
+    clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(100));
+    f.conn.SetDefaultEncryptionLevel(ENCRYPTION_INITIAL);
+    f.conn.SendCryptoDataWithString("chlo", 0, ENCRYPTION_INITIAL);
+
+    clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(900));
+    EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+    QuicAckFrame ack_frame = InitAckFrame(1);
+    ASSERT_LT(f.ReceiveFrames(1, ENCRYPTION_INITIAL, {QuicFrame(&ack_frame)}),
+              1200u);
+    // With the flag disabled or without DUIA, a <1200B Initial packet extends
+    // the idle timeout.
+    EXPECT_EQ(clock_.Now() + kEffectiveClientIdleTimeout,
+              f.conn.GetTimeoutAlarm()->deadline());
+  }
+}
+
+TEST_P(QuicConnectionTest,
+       MaybeSendPendingHandshakeAcksPrefersPendingHandshakeAckOverInitialAck) {
+  if (!connection_.SupportsMultiplePacketNumberSpaces()) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_send_acks_after_on_can_write2, true);
+  SetQuicReloadableFlag(quic_delay_and_unpad_initial_acks, true);
+  InitialAckTestFixture f(Perspective::IS_CLIENT, version(), connection_id_,
+                          helper_.get(), alarm_factory_.get(), &clock_,
+                          connection_id_generator_, &visitor_, {kSAOW, kDUIA});
+  f.InstallHandshakeCrypters();
+  f.conn.SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  f.conn.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+
+  EXPECT_CALL(visitor_, OnSuccessfulVersionNegotiation(_));
+  EXPECT_CALL(visitor_, OnCryptoFrame(_)).Times(2);
+  // Receive ServerHello (INITIAL): 3ms Initial ACK scheduled.
+  f.ReceiveCryptoPacket(1, ENCRYPTION_INITIAL, /*pad_initial=*/false);
+  // Advance 2.5ms and receive HANDSHAKE#0: 1ms Handshake ACK scheduled (due at
+  // +3.5ms, NOT yet due when Initial ACK becomes due at +3ms).
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(2500));
+  f.ReceiveCryptoPacket(2, ENCRYPTION_HANDSHAKE);
+  clock_.AdvanceTime(QuicTime::Delta::FromMicroseconds(500));
+
+  EXPECT_CALL(visitor_, OnHandshakePacketSent()).Times(1);
+  {
+    QuicConnection::ScopedPacketFlusher flusher(&f.conn);
+    f.conn.MaybeSendPendingHandshakeAcks();
+  }
+  EXPECT_EQ(1u, f.writer.packets_write_attempts());
+  EXPECT_LT(f.writer.last_packet_size(), kDefaultMaxPacketSize);
+  EXPECT_EQ(ENCRYPTION_HANDSHAKE, f.conn.sent_packet_manager()
+                                      .unacked_packets()
+                                      .GetTransmissionInfo(QuicPacketNumber(1))
+                                      .encryption_level);
+  EXPECT_FALSE(f.conn.HasPendingAcks());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

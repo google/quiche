@@ -486,6 +486,21 @@ void QuicReceivedPacketManager::ResetAckStates() {
   last_sent_largest_acked_ = LargestAcked(ack_frame_);
 }
 
+void QuicReceivedPacketManager::SetInitialMaxAckDelay(
+    QuicTime::Delta local_max_ack_delay, QuicTime now) {
+  if (last_sent_largest_acked_.IsInitialized()) {
+    return;
+  }
+  local_max_ack_delay_ = local_max_ack_delay;
+  if (ack_timeout_.IsInitialized()) {
+    const QuicTime base_time = time_largest_observed_.IsInitialized()
+                                   ? std::min(time_largest_observed_, now)
+                                   : now;
+    ack_timeout_ =
+        std::min(ack_timeout_, std::max(now, base_time + local_max_ack_delay_));
+  }
+}
+
 bool QuicReceivedPacketManager::HasMissingPackets() const {
   if (ack_frame_.packets.Empty()) {
     return false;

@@ -14,6 +14,15 @@
 
 namespace quic {
 
+namespace {
+
+// Max ACK delay for the first Initial packet on both client and server when
+// quic_delay_and_unpad_initial_acks is enabled.
+constexpr QuicTime::Delta kInitialMaxAckDelay =
+    QuicTime::Delta::FromMilliseconds(3);
+
+}  // namespace
+
 UberReceivedPacketManager::UberReceivedPacketManager(QuicConnectionStats* stats,
                                                      Perspective perspective,
                                                      bool is_ietf_quic)
@@ -162,7 +171,17 @@ QuicTime UberReceivedPacketManager::GetAckTimeout(
   if (!is_ietf_quic_) {
     return received_packet_managers_[0].ack_timeout();
   }
-  return received_packet_managers_[packet_number_space].ack_timeout();
+  QuicTime ack_timeout =
+      received_packet_managers_[packet_number_space].ack_timeout();
+  if (prefer_handshake_ack_ && packet_number_space == HANDSHAKE_DATA &&
+      ack_timeout.IsInitialized()) {
+    const QuicTime initial_timeout =
+        received_packet_managers_[INITIAL_DATA].ack_timeout();
+    if (initial_timeout.IsInitialized()) {
+      ack_timeout = std::min(ack_timeout, initial_timeout);
+    }
+  }
+  return ack_timeout;
 }
 
 QuicTime UberReceivedPacketManager::GetEarliestAckTimeout() const {
@@ -203,6 +222,16 @@ void UberReceivedPacketManager::set_min_received_before_ack_decimation(
 void UberReceivedPacketManager::set_ack_frequency(size_t new_value) {
   for (auto& received_packet_manager : received_packet_managers_) {
     received_packet_manager.set_ack_frequency(new_value);
+  }
+}
+
+void UberReceivedPacketManager::EnableDelayAndUnpadInitialAcks(
+    Perspective perspective, QuicTime now) {
+  QUICHE_DCHECK(is_ietf_quic_);
+  received_packet_managers_[INITIAL_DATA].SetInitialMaxAckDelay(
+      kInitialMaxAckDelay, now);
+  if (perspective == Perspective::IS_CLIENT) {
+    prefer_handshake_ack_ = true;
   }
 }
 

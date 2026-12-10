@@ -5096,6 +5096,93 @@ TEST_P(QuicPacketCreatorTest, SerializeCoalescedServerInitialPingNotPadded) {
   EXPECT_LT(coalesced_length, coalesced.max_packet_length());
 }
 
+TEST_P(QuicPacketCreatorTest, SerializeUnpaddedServerInitialAckOnly) {
+  if (!VersionIsIetfQuic(creator_.transport_version())) {
+    return;
+  }
+  QuicFramerPeer::SetPerspective(&client_framer_, Perspective::IS_SERVER);
+
+  QuicCoalescedPacket coalesced;
+  quiche::SimpleBufferAllocator allocator;
+  QuicSocketAddress self_address(QuicIpAddress::Loopback4(), 1);
+  QuicSocketAddress peer_address(QuicIpAddress::Loopback4(), 2);
+
+  creator_.set_encryption_level(ENCRYPTION_INITIAL);
+  QuicAckFrame ack_frame(InitAckFrame(1));
+  frames_.push_back(QuicFrame(&ack_frame));
+  SerializedPacket initial_packet = SerializeAllFrames(frames_);
+  frames_.clear();
+  ASSERT_TRUE(coalesced.MaybeCoalescePacket(
+      initial_packet, self_address, peer_address, &allocator,
+      creator_.max_packet_length(), ECN_NOT_ECT, 0));
+
+  char buffer[kMaxOutgoingPacketSize];
+  // When allow_unpadded_server_initial_ack is false, standalone server Initial
+  // ACK is padded to full (even when allow_unpadded_server_initial is true).
+  EXPECT_EQ(coalesced.max_packet_length(),
+            creator_.SerializeCoalescedPacket(
+                coalesced, buffer, kMaxOutgoingPacketSize,
+                /*allow_unpadded_server_initial=*/false,
+                /*allow_unpadded_server_initial_ack=*/false));
+  EXPECT_EQ(coalesced.max_packet_length(),
+            creator_.SerializeCoalescedPacket(
+                coalesced, buffer, kMaxOutgoingPacketSize,
+                /*allow_unpadded_server_initial=*/true,
+                /*allow_unpadded_server_initial_ack=*/false));
+
+  // When allow_unpadded_server_initial_ack is true, standalone server Initial
+  // ACK is not padded.
+  size_t unpadded_length = creator_.SerializeCoalescedPacket(
+      coalesced, buffer, kMaxOutgoingPacketSize,
+      /*allow_unpadded_server_initial=*/false,
+      /*allow_unpadded_server_initial_ack=*/true);
+  EXPECT_EQ(coalesced.length(), unpadded_length);
+  EXPECT_LT(unpadded_length, coalesced.max_packet_length());
+
+  // Coalesced server Initial ACK + Handshake is also not padded.
+  creator_.set_encryption_level(ENCRYPTION_HANDSHAKE);
+  frames_.push_back(QuicFrame(QuicPingFrame()));
+  SerializedPacket handshake_packet = SerializeAllFrames(frames_);
+  frames_.clear();
+  ASSERT_TRUE(coalesced.MaybeCoalescePacket(
+      handshake_packet, self_address, peer_address, &allocator,
+      creator_.max_packet_length(), ECN_NOT_ECT, 0));
+  size_t coalesced_length = creator_.SerializeCoalescedPacket(
+      coalesced, buffer, kMaxOutgoingPacketSize,
+      /*allow_unpadded_server_initial=*/false,
+      /*allow_unpadded_server_initial_ack=*/true);
+  EXPECT_EQ(coalesced.length(), coalesced_length);
+  EXPECT_LT(coalesced_length, coalesced.max_packet_length());
+}
+
+TEST_P(QuicPacketCreatorTest, SerializeClientInitialAckOnlyStillPadded) {
+  if (!VersionIsIetfQuic(creator_.transport_version())) {
+    return;
+  }
+
+  QuicCoalescedPacket coalesced;
+  quiche::SimpleBufferAllocator allocator;
+  QuicSocketAddress self_address(QuicIpAddress::Loopback4(), 1);
+  QuicSocketAddress peer_address(QuicIpAddress::Loopback4(), 2);
+
+  creator_.set_encryption_level(ENCRYPTION_INITIAL);
+  QuicAckFrame ack_frame(InitAckFrame(1));
+  frames_.push_back(QuicFrame(&ack_frame));
+  SerializedPacket initial_packet = SerializeAllFrames(frames_);
+  frames_.clear();
+  ASSERT_TRUE(coalesced.MaybeCoalescePacket(
+      initial_packet, self_address, peer_address, &allocator,
+      creator_.max_packet_length(), ECN_NOT_ECT, 0));
+
+  char buffer[kMaxOutgoingPacketSize];
+  // RFC 9000 Section 14.1 requires client Initial packets to always be padded.
+  EXPECT_EQ(coalesced.max_packet_length(),
+            creator_.SerializeCoalescedPacket(
+                coalesced, buffer, kMaxOutgoingPacketSize,
+                /*allow_unpadded_server_initial=*/true,
+                /*allow_unpadded_server_initial_ack=*/true));
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

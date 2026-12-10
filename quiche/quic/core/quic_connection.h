@@ -2061,6 +2061,14 @@ class QUICHE_EXPORT QuicConnection
   // (dropping INITIAL keys in ~ScopedPacketFlusher()).
   bool ShouldClientSuppressInitialAck() const;
 
+  // Returns true if the last received packet should not extend the idle timeout
+  // (Initial packets smaller than 1200 bytes under DUIA).
+  bool ShouldIgnoreLastPacketForIdleTimeout() const {
+    return delay_and_unpad_initial_acks_ &&
+           last_received_packet_info_.decrypted_level == ENCRYPTION_INITIAL &&
+           last_received_packet_info_.length < kMinClientInitialPacketLength;
+  }
+
   // Called to update ACK timeout when an retransmittable frame has been parsed.
   void MaybeUpdateAckTimeout();
 
@@ -2700,6 +2708,7 @@ class QUICHE_EXPORT QuicConnection
   // PTO has been armed on receipt of an undecryptable packet, so it is armed
   // at most once per connection.
   bool fast_pto_on_undecryptable_packet_ : 1 = false;
+  bool delay_and_unpad_initial_acks_ : 1 = false;
   // When initialized, the time at which the fast PTO armed upon receipt of the
   // first undecryptable packet should fire.
   QuicTime undecryptable_packet_pto_deadline_ = QuicTime::Zero();
