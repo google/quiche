@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "absl/base/attributes.h"
+#include "absl/types/span.h"
 #include "quiche/quic/core/quic_connection_id.h"
 #include "quiche/quic/load_balancer/load_balancer_config.h"
 #include "quiche/quic/load_balancer/load_balancer_server_id.h"
@@ -49,6 +50,13 @@ class QUIC_EXPORT_PRIVATE LoadBalancerDecoder {
   // longer than necessary without error. If GetServerId() returns false, there
   // are no guarantees about the properties of |server_id|.
   ABSL_MUST_USE_RESULT bool GetServerId(const QuicConnectionId& connection_id,
+                                        LoadBalancerServerId& server_id) const;
+
+  // Same as above, but takes |connection_id| as raw bytes, for load balancers
+  // that read it from a packet without constructing a QuicConnectionId. A
+  // caller that doesn't know the connection ID's length, as with a short header
+  // packet, can pass the rest of the packet starting at the connection ID.
+  ABSL_MUST_USE_RESULT bool GetServerId(absl::Span<const uint8_t> connection_id,
                                         LoadBalancerServerId& server_id) const;
 
   // Returns the config ID stored in the first two bits of |connection_id|, or

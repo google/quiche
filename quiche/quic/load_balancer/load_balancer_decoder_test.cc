@@ -29,6 +29,14 @@ inline LoadBalancerServerId MakeServerId(const uint8_t array[],
   return LoadBalancerServerId(absl::Span<const uint8_t>(array, length));
 }
 
+// Returns the bytes of |connection_id|, to test the GetServerId() overload that
+// takes raw bytes.
+absl::Span<const uint8_t> RawBytes(const QuicConnectionId& connection_id) {
+  return absl::MakeConstSpan(
+      reinterpret_cast<const uint8_t*>(connection_id.data()),
+      connection_id.length());
+}
+
 constexpr char kRawKey[] = {0x8f, 0x95, 0xf0, 0x92, 0x45, 0x76, 0x5f, 0x80,
                             0x25, 0x69, 0x34, 0xe5, 0x0c, 0x66, 0x20, 0x7f};
 constexpr absl::string_view kKey(kRawKey, kLoadBalancerKeyLen);
@@ -60,6 +68,9 @@ TEST_F(LoadBalancerDecoderTest, UnencryptedConnectionIdTestVectors) {
     EXPECT_TRUE(decoder.AddConfig(test.config));
     EXPECT_TRUE(decoder.GetServerId(test.connection_id, answer));
     EXPECT_EQ(answer, test.server_id);
+    LoadBalancerServerId raw_answer;
+    EXPECT_TRUE(decoder.GetServerId(RawBytes(test.connection_id), raw_answer));
+    EXPECT_EQ(raw_answer, test.server_id);
   }
 }
 
@@ -102,6 +113,9 @@ TEST_F(LoadBalancerDecoderTest, DecoderTestVectors) {
     LoadBalancerServerId answer;
     EXPECT_TRUE(decoder.GetServerId(test.connection_id, answer));
     EXPECT_EQ(answer, test.server_id);
+    LoadBalancerServerId raw_answer;
+    EXPECT_TRUE(decoder.GetServerId(RawBytes(test.connection_id), raw_answer));
+    EXPECT_EQ(raw_answer, test.server_id);
   }
 }
 
@@ -250,6 +264,36 @@ TEST_F(LoadBalancerDecoderTest, OnePassIgnoreAdditionalBytes) {
   LoadBalancerServerId answer;
   EXPECT_TRUE(decoder.GetServerId(cid, answer));
   EXPECT_EQ(answer, original_server_id);
+}
+
+TEST_F(LoadBalancerDecoderTest, RawBytesIgnoreAdditionalBytes) {
+  // A load balancer that doesn't know the length of a short header connection
+  // ID can pass the rest of the packet starting at the connection ID.
+  uint8_t ptext[] = {0x00, 0xed, 0x79, 0x3a, 0x51, 0xd4, 0x9b, 0x8f, 0x5f, 0xee,
+                     0x08, 0x0d, 0xbf, 0x48, 0xc0, 0xd1, 0xe5, 0xda, 0x41};
+  uint8_t ctext[] = {0x00, 0x4d, 0xd2, 0xd0, 0x5a, 0x7b, 0x0d, 0xe9, 0xb2, 0xb9,
+                     0x90, 0x7a, 0xfb, 0x5e, 0xcf, 0x8c, 0xc3, 0xda, 0x41};
+  LoadBalancerDecoder decoder;
+  decoder.AddConfig(
+      *LoadBalancerConfig::Create(0, 8, 8, absl::string_view(kRawKey, 16)));
+  LoadBalancerServerId original_server_id(absl::Span<uint8_t>(&ptext[1], 8));
+  LoadBalancerServerId answer;
+  EXPECT_TRUE(decoder.GetServerId(absl::MakeConstSpan(ctext), answer));
+  EXPECT_EQ(answer, original_server_id);
+}
+
+TEST_F(LoadBalancerDecoderTest, RawBytesInvalidConnectionId) {
+  LoadBalancerDecoder decoder;
+  EXPECT_TRUE(
+      decoder.AddConfig(*LoadBalancerConfig::CreateUnencrypted(0, 3, 4)));
+  LoadBalancerServerId answer;
+  EXPECT_FALSE(decoder.GetServerId(absl::Span<const uint8_t>(), answer));
+  const uint8_t unroutable[] = {0xe0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+  EXPECT_FALSE(decoder.GetServerId(absl::MakeConstSpan(unroutable), answer));
+  const uint8_t no_config[] = {0x20, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+  EXPECT_FALSE(decoder.GetServerId(absl::MakeConstSpan(no_config), answer));
+  const uint8_t too_short[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+  EXPECT_FALSE(decoder.GetServerId(absl::MakeConstSpan(too_short), answer));
 }
 
 }  // namespace

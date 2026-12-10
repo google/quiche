@@ -34,11 +34,22 @@ void LoadBalancerDecoder::DeleteConfig(uint8_t config_id) {
   config_[config_id].reset();
 }
 
-// This is the core logic to extract a server ID given a valid config and
-// connection ID of sufficient length.
 bool LoadBalancerDecoder::GetServerId(const QuicConnectionId& connection_id,
                                       LoadBalancerServerId& server_id) const {
-  std::optional<uint8_t> config_id = GetConfigId(connection_id);
+  return GetServerId(absl::MakeConstSpan(
+                         reinterpret_cast<const uint8_t*>(connection_id.data()),
+                         connection_id.length()),
+                     server_id);
+}
+
+// This is the core logic to extract a server ID given a valid config and
+// connection ID of sufficient length.
+bool LoadBalancerDecoder::GetServerId(absl::Span<const uint8_t> connection_id,
+                                      LoadBalancerServerId& server_id) const {
+  if (connection_id.empty()) {
+    return false;
+  }
+  std::optional<uint8_t> config_id = GetConfigId(connection_id[0]);
   if (!config_id.has_value()) {
     return false;
   }
@@ -48,22 +59,20 @@ bool LoadBalancerDecoder::GetServerId(const QuicConnectionId& connection_id,
   }
   // Benchmark tests show that minimizing the computation inside
   // LoadBalancerConfig saves CPU cycles.
-  if (connection_id.length() < config->total_len()) {
+  if (connection_id.size() < config->total_len()) {
     return false;
   }
-  const uint8_t* data =
-      reinterpret_cast<const uint8_t*>(connection_id.data()) + 1;
+  const uint8_t* data = connection_id.data() + 1;
   uint8_t server_id_len = config->server_id_len();
   server_id.set_length(server_id_len);
   if (!config->IsEncrypted()) {
-    memcpy(server_id.mutable_data(), connection_id.data() + 1, server_id_len);
+    memcpy(server_id.mutable_data(), data, server_id_len);
     return true;
   }
   if (config->plaintext_len() == kLoadBalancerBlockSize) {
     return config->BlockDecrypt(data, server_id.mutable_data());
   }
-  return config->FourPassDecrypt(
-      absl::MakeConstSpan(data, connection_id.length() - 1), server_id);
+  return config->FourPassDecrypt(connection_id.subspan(1), server_id);
 }
 
 std::optional<uint8_t> LoadBalancerDecoder::GetConfigId(
