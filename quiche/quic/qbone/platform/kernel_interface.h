@@ -80,75 +80,81 @@ class ParametrizedKernel final : public KernelInterface {
 
   int bind(int fd, const struct sockaddr* addr, socklen_t addr_len) override {
     static Runner syscall("bind");
-    return syscall.Retry(&::bind, fd, addr, addr_len);
+    return syscall.Retry([&]() { return ::bind(fd, addr, addr_len); });
   }
   int close(int fd) override {
     static Runner syscall("close");
-    return syscall.Retry(&::close, fd);
+    return syscall.Retry([&]() { return ::close(fd); });
   }
   int ioctl(int fd, int request, void* argp) override {
     static Runner syscall("ioctl");
-    return syscall.Retry(&::ioctl, fd, request, argp);
+    return syscall.Retry([&]() { return ::ioctl(fd, request, argp); });
   }
   int open(const char* pathname, int flags) override {
     static Runner syscall("open");
-    return syscall.Retry(&::open, pathname, flags);
+    return syscall.Retry([&]() { return ::open(pathname, flags); });
   }
   ssize_t read(int fd, void* buf, size_t count) override {
     static Runner syscall("read");
-    return syscall.Run(&::read, fd, buf, count);
+    return syscall.Run([&]() { return ::read(fd, buf, count); });
   }
   ssize_t readv(int fd, const struct iovec* iov, int iovcnt) override {
     static Runner syscall("readv");
-    return syscall.Run(&::readv, fd, iov, iovcnt);
+    return syscall.Run([&]() { return ::readv(fd, iov, iovcnt); });
   }
   ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags,
                    struct sockaddr* src_addr, socklen_t* addrlen) override {
     static Runner syscall("recvfrom");
-    return syscall.RetryOnError(&::recvfrom, static_cast<ssize_t>(-1), sockfd,
-                                buf, len, flags, src_addr, addrlen);
+    return syscall.RetryOnError(
+        [&]() {
+          return ::recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+        },
+        static_cast<ssize_t>(-1));
   }
   int recvmmsg(int sockfd, struct mmsghdr* msgvec, unsigned int vlen, int flags,
                struct timespec* timeout) override {
     static Runner syscall("recvmmsg");
-    return syscall.Run(&::recvmmsg, sockfd, msgvec, vlen, flags, timeout);
+    return syscall.Run(
+        [&]() { return ::recvmmsg(sockfd, msgvec, vlen, flags, timeout); });
   }
   ssize_t sendmsg(int sockfd, const struct msghdr* msg, int flags) override {
     static Runner syscall("sendmsg");
-    return syscall.RetryOnError(&::sendmsg, static_cast<ssize_t>(-1), sockfd,
-                                msg, flags);
+    return syscall.RetryOnError([&]() { return ::sendmsg(sockfd, msg, flags); },
+                                static_cast<ssize_t>(-1));
   }
   ssize_t sendto(int sockfd, const void* buf, size_t len, int flags,
                  const struct sockaddr* dest_addr, socklen_t addrlen) override {
     static Runner syscall("sendto");
-    return syscall.RetryOnError(&::sendto, static_cast<ssize_t>(-1), sockfd,
-                                buf, len, flags, dest_addr, addrlen);
+    return syscall.RetryOnError(
+        [&]() { return ::sendto(sockfd, buf, len, flags, dest_addr, addrlen); },
+        static_cast<ssize_t>(-1));
   }
   int socket(int domain, int type, int protocol) override {
     static Runner syscall("socket");
-    return syscall.Retry(&::socket, domain, type, protocol);
+    return syscall.Retry([&]() { return ::socket(domain, type, protocol); });
   }
   int setsockopt(int fd, int level, int optname, const void* optval,
                  socklen_t optlen) override {
     static Runner syscall("setsockopt");
-    return syscall.Retry(&::setsockopt, fd, level, optname, optval, optlen);
+    return syscall.Retry(
+        [&]() { return ::setsockopt(fd, level, optname, optval, optlen); });
   }
   ssize_t write(int fd, const void* buf, size_t count) override {
     static Runner syscall("write");
-    return syscall.Run(&::write, fd, buf, count);
+    return syscall.Run([&]() { return ::write(fd, buf, count); });
   }
   ssize_t writev(int fd, const struct iovec* iov, int iovcnt) override {
     static Runner syscall("writev");
-    return syscall.Run(&::writev, fd, iov, iovcnt);
+    return syscall.Run([&]() { return ::writev(fd, iov, iovcnt); });
   }
   int getsockname(int sockfd, struct sockaddr* addr,
                   socklen_t* addrlen) override {
     static Runner syscall("getsockname");
-    return syscall.Run(&::getsockname, sockfd, addr, addrlen);
+    return syscall.Run([&]() { return ::getsockname(sockfd, addr, addrlen); });
   }
   unsigned int if_nametoindex(const char* ifname) override {
     static Runner syscall("if_nametoindex");
-    return syscall.Run(&::if_nametoindex, ifname);
+    return syscall.Run([&]() { return ::if_nametoindex(ifname); });
   }
 };
 
