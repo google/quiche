@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/strings/string_view.h"
@@ -17,6 +18,7 @@
 #include "quiche/quic/platform/api/quic_socket_address.h"
 #include "quiche/quic/platform/api/quic_test.h"
 #include "quiche/common/platform/api/quiche_reference_counted.h"
+#include "quiche/common/quiche_callbacks.h"
 
 namespace quic {
 namespace test {
@@ -30,6 +32,12 @@ namespace test {
 // FakeProofSource::GetTicketCrypter.
 class FakeProofSource : public ProofSource {
  public:
+  // Optional hook that changes the result passed to SignatureCallback::Run in
+  // ComputeTlsSignature.
+  using SignatureCallbackModifier = quiche::MultiUseCallback<void(
+      bool& ok, std::string& signature,
+      std::unique_ptr<ProofSource::Details>& details)>;
+
   explicit FakeProofSource(const std::string& trust_anchor_id = "");
   ~FakeProofSource() override;
 
@@ -68,6 +76,10 @@ class FakeProofSource : public ProofSource {
   // ProofSourceForTesting will be returned instead.
   void SetTicketCrypter(std::unique_ptr<TicketCrypter> ticket_crypter);
 
+  void SetSignatureCallbackModifier(SignatureCallbackModifier modifier) {
+    signature_callback_modifier_ = std::move(modifier);
+  }
+
   // Get the number of callbacks which are pending
   int NumPendingCallbacks() const;
 
@@ -76,6 +88,9 @@ class FakeProofSource : public ProofSource {
   void InvokePendingCallback(int n);
 
  private:
+  // Declare before delegate_ and pending_ops_ because ModifyingCallback holds a
+  // pointer to it.
+  SignatureCallbackModifier signature_callback_modifier_;
   std::unique_ptr<ProofSource> delegate_;
   std::unique_ptr<TicketCrypter> ticket_crypter_;
   bool active_ = false;

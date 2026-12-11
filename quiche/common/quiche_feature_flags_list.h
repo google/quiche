@@ -68,6 +68,7 @@ QUICHE_FLAG(bool, quiche_reloadable_flag_quic_parse_cert_compression_algos_from_
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_prioritize_handshake_frames, false, false, "When true and the client sends the PHSR connection option, QuicSession::RetransmitLostData writes buffered CRYPTO frames and control frames before retransmitting lost application stream data.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_priority_respect_incremental, false, false, "If true, respect the incremental parameter of each stream in QuicWriteBlockedList.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_receive_ack_frequency2, false, false, "When true, advertises support for ACK_FREQUENCY and IMMEDIATE_ACK from draft-ietf-quic-ack-frequency-14 and processes them correctly.")
+QUICHE_FLAG(bool, quiche_reloadable_flag_quic_record_compute_signature_failure_details, false, false, "If true, retain ProofSource::Details and record ComputeSignatureStatus on signature failures in TlsServerHandshaker.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_reject_empty_cid_in_ncid, false, true, "If true, QUIC framer will reject NEW_CONNECTION_ID frames with empty connection IDs.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_reject_unusable_ech_config, false, true, "When true, calls SSL_set_reject_unusable_ech_config in TlsClientHandshaker.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_require_handshake_confirmation, true, true, "If true, require handshake confirmation for QUIC connections, functionally disabling 0-rtt handshakes.")

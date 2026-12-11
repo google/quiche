@@ -756,6 +756,17 @@ ssl_private_key_result_t TlsServerHandshaker::PrivateKeyComplete(
   }
 
   const bool success = HasValidSignature(max_out);
+  if (record_compute_signature_failure_details_) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_record_compute_signature_failure_details,
+                                 1, 2);
+    if (success) {
+      compute_signature_status_ = ComputeSignatureStatus::kSucceeded;
+    } else if (compute_signature_callback_ok_) {
+      compute_signature_status_ = ComputeSignatureStatus::kInvalidSignature;
+    } else {
+      compute_signature_status_ = ComputeSignatureStatus::kFailed;
+    }
+  }
   QuicConnectionStats::TlsServerOperationStats compute_signature_stats;
   compute_signature_stats.success = success;
   if (async_op_timer_.has_value()) {
@@ -795,7 +806,15 @@ void TlsServerHandshaker::OnComputeSignatureDone(
   QUIC_TRACESTRING(absl::StrCat("TLS compute signature done. ok:", ok,
                                 ", len(signature):", signature.size()));
 
-  if (ok) {
+  if (record_compute_signature_failure_details_) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_record_compute_signature_failure_details,
+                                 2, 2);
+    proof_source_details_ = std::move(details);
+    compute_signature_callback_ok_ = ok;
+    if (ok) {
+      cert_verify_sig_ = std::move(signature);
+    }
+  } else if (ok) {
     cert_verify_sig_ = std::move(signature);
     proof_source_details_ = std::move(details);
   }

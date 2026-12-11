@@ -14,8 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
-#include "absl/base/macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "openssl/ssl.h"
@@ -37,6 +35,7 @@
 #include "quiche/quic/core/quic_versions.h"
 #include "quiche/quic/core/tls_handshaker.h"
 #include "quiche/quic/platform/api/quic_flags.h"
+#include "quiche/quic/platform/api/quic_socket_address.h"
 #include "quiche/quic/platform/api/quic_test.h"
 #include "quiche/quic/test_tools/crypto_test_utils.h"
 #include "quiche/quic/test_tools/failing_proof_source.h"
@@ -193,6 +192,8 @@ class TestTlsServerHandshaker : public TlsServerHandshaker {
   }
 
   using TlsServerHandshaker::AdvanceHandshake;
+  using TlsServerHandshaker::compute_signature_status;
+  using TlsServerHandshaker::ComputeSignatureStatus;
   using TlsServerHandshaker::expected_ssl_error;
 
  protected:
@@ -2059,6 +2060,213 @@ TEST_P(TlsServerHandshakerTest,
       last_select_cert_args().ssl_config.early_data_enabled.value_or(true));
   EXPECT_TRUE(server_stream()->IsZeroRtt());
   EXPECT_TRUE(client_stream()->EarlyDataAccepted());
+}
+
+TEST_P(TlsServerHandshakerTest, ComputeSignatureStatusAndDetails) {
+  struct TestProofSourceDetails : public ProofSource::Details {};
+  struct ComputeSignatureStatusTestCase {
+    std::string name;
+    bool flag_enabled = true;
+    bool async = false;
+    bool callback_ok = true;
+    std::optional<std::string> sig_override = std::nullopt;
+    bool fail_sync_without_callback = false;
+    TestTlsServerHandshaker::ComputeSignatureStatus expected_status =
+        TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted;
+    bool expect_details_non_null = false;
+    bool expected_handshake_confirmed = false;
+  };
+  const std::vector<ComputeSignatureStatusTestCase> cases = {
+      {
+          .name = "ValidSync",
+          .flag_enabled = true,
+          .callback_ok = true,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kSucceeded,
+          .expect_details_non_null = true,
+          .expected_handshake_confirmed = true,
+      },
+      {
+          .name = "ValidAsync",
+          .flag_enabled = true,
+          .async = true,
+          .callback_ok = true,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kSucceeded,
+          .expect_details_non_null = true,
+          .expected_handshake_confirmed = true,
+      },
+      {
+          .name = "FailedSync",
+          .flag_enabled = true,
+          .callback_ok = false,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kFailed,
+          .expect_details_non_null = true,
+      },
+      {
+          .name = "FailedAsync",
+          .flag_enabled = true,
+          .async = true,
+          .callback_ok = false,
+          .sig_override = "",
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kFailed,
+          .expect_details_non_null = true,
+      },
+      {
+          .name = "EmptySigAsync",
+          .flag_enabled = true,
+          .async = true,
+          .callback_ok = true,
+          .sig_override = "",
+          .expected_status = TestTlsServerHandshaker::ComputeSignatureStatus::
+              kInvalidSignature,
+          .expect_details_non_null = true,
+      },
+      {
+          .name = "OversizedSigSync",
+          .flag_enabled = true,
+          .callback_ok = true,
+          .sig_override = std::string(16385, 'a'),
+          .expected_status = TestTlsServerHandshaker::ComputeSignatureStatus::
+              kInvalidSignature,
+          .expect_details_non_null = true,
+      },
+      {
+          .name = "SyncFailureWithoutCallback",
+          .flag_enabled = true,
+          .fail_sync_without_callback = true,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kFailed,
+          .expect_details_non_null = false,
+      },
+      {
+          .name = "FlagOffValidSync",
+          .flag_enabled = false,
+          .callback_ok = true,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted,
+          .expect_details_non_null = true,
+          .expected_handshake_confirmed = true,
+      },
+      {
+          .name = "FlagOffFailedAsync",
+          .flag_enabled = false,
+          .async = true,
+          .callback_ok = false,
+          .sig_override = "",
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted,
+          .expect_details_non_null = false,
+      },
+      {
+          .name = "FlagOffEmptySigSync",
+          .flag_enabled = false,
+          .callback_ok = true,
+          .sig_override = "",
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted,
+          .expect_details_non_null = true,
+      },
+      {
+          .name = "FlagOffSyncFailureWithoutCallback",
+          .flag_enabled = false,
+          .fail_sync_without_callback = true,
+          .expected_status =
+              TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted,
+          .expect_details_non_null = false,
+      },
+  };
+
+  for (const ComputeSignatureStatusTestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    server_session_.reset();
+    client_session_.reset();
+    server_handshaker_ = nullptr;
+    SetQuicReloadableFlag(quic_record_compute_signature_failure_details,
+                          test_case.flag_enabled);
+    client_crypto_config_ = std::make_unique<QuicCryptoClientConfig>(
+        crypto_test_utils::ProofVerifierForTesting(),
+        std::make_unique<test::SimpleSessionCache>());
+
+    FakeProofSource* proof_source_ptr = nullptr;
+    if (test_case.fail_sync_without_callback) {
+      class SyncFailWithoutCallbackHandle : public FakeProofSourceHandle {
+       public:
+        SyncFailWithoutCallbackHandle(ProofSource* delegate,
+                                      ProofSourceHandleCallback* callback)
+            : FakeProofSourceHandle(delegate, callback, Action::DELEGATE_SYNC,
+                                    Action::DELEGATE_SYNC) {}
+
+        QuicAsyncStatus ComputeSignature(
+            const QuicSocketAddress& /*server_address*/,
+            const QuicSocketAddress& /*client_address*/,
+            const std::string& /*hostname*/, uint16_t /*signature_algorithm*/,
+            absl::string_view /*in*/, size_t /*max_signature_size*/) override {
+          return QUIC_FAILURE;
+        }
+      };
+      InitializeServerConfig();
+      InitializeServerWithFakeProofSourceHandle();
+      EXPECT_CALL(*server_handshaker_, MaybeCreateProofSourceHandle())
+          .WillOnce([this]() {
+            return std::make_unique<SyncFailWithoutCallbackHandle>(
+                server_crypto_config_->proof_source(), server_handshaker_);
+          });
+    } else {
+      std::unique_ptr<FakeProofSource> proof_source = InitializeProofSource();
+      proof_source_ptr = proof_source.get();
+      proof_source_ptr->SetSignatureCallbackModifier(
+          [callback_ok = test_case.callback_ok,
+           sig_override = test_case.sig_override](
+              bool& ok, std::string& signature,
+              std::unique_ptr<ProofSource::Details>& details) {
+            ok = callback_ok;
+            if (sig_override.has_value()) {
+              signature = *sig_override;
+            }
+            details = std::make_unique<TestProofSourceDetails>();
+          });
+      InitializeServerConfigWithProofSourceAndVerifier(std::move(proof_source),
+                                                       nullptr);
+      InitializeServerWithFakeProofSourceHandle();
+    }
+    InitializeFakeClient();
+
+    if (test_case.async) {
+      proof_source_ptr->Activate();
+    }
+    if (!test_case.expected_handshake_confirmed) {
+      EXPECT_CALL(*server_connection_,
+                  CloseConnection(QUIC_HANDSHAKE_FAILED, _, _))
+          .Times(testing::AtLeast(1));
+    }
+
+    AdvanceHandshakeWithFakeClient();
+    if (test_case.async) {
+      if (proof_source_ptr->NumPendingCallbacks() != 1) {
+        ADD_FAILURE() << "Expected 1 pending callback, got "
+                      << proof_source_ptr->NumPendingCallbacks();
+        continue;
+      }
+      EXPECT_EQ(server_handshaker_->compute_signature_status(),
+                TestTlsServerHandshaker::ComputeSignatureStatus::kNotCompleted);
+      proof_source_ptr->InvokePendingCallback(0);
+    }
+    if (test_case.expected_handshake_confirmed) {
+      CompleteCryptoHandshake();
+      ExpectHandshakeSuccessful();
+    } else {
+      EXPECT_FALSE(server_handshaker_->one_rtt_keys_available());
+      EXPECT_FALSE(server_handshaker_->encryption_established());
+    }
+
+    EXPECT_EQ(server_handshaker_->compute_signature_status(),
+              test_case.expected_status);
+    EXPECT_EQ(server_handshaker_->ProofSourceDetails() != nullptr,
+              test_case.expect_details_non_null);
+  }
 }
 
 }  // namespace

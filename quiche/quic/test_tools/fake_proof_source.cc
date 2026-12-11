@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_versions.h"
@@ -20,6 +21,30 @@
 
 namespace quic {
 namespace test {
+namespace {
+
+class ModifyingCallback : public ProofSource::SignatureCallback {
+ public:
+  // `*modifier` must outlive ModifyingCallback.
+  ModifyingCallback(
+      std::unique_ptr<ProofSource::SignatureCallback> absl_nonnull inner,
+      const FakeProofSource::SignatureCallbackModifier* absl_nonnull modifier)
+      : inner_(std::move(inner)), modifier_(modifier) {}
+
+  void Run(bool ok, std::string signature,
+           std::unique_ptr<ProofSource::Details> details) override {
+    if (*modifier_ != nullptr) {
+      (*modifier_)(ok, signature, details);
+    }
+    inner_->Run(ok, std::move(signature), std::move(details));
+  }
+
+ private:
+  std::unique_ptr<ProofSource::SignatureCallback> absl_nonnull inner_;
+  const FakeProofSource::SignatureCallbackModifier* absl_nonnull modifier_;
+};
+
+}  // namespace
 
 FakeProofSource::FakeProofSource(const std::string& trust_anchor_id)
     : delegate_(crypto_test_utils::ProofSourceForTesting(trust_anchor_id)) {
@@ -106,6 +131,12 @@ void FakeProofSource::ComputeTlsSignature(
     uint16_t signature_algorithm, absl::string_view in,
     std::unique_ptr<ProofSource::SignatureCallback> callback) {
   QUIC_LOG(INFO) << "FakeProofSource::ComputeTlsSignature";
+  if (signature_callback_modifier_ != nullptr) {
+    // FakeProofSource destroys delegate_ and pending_ops_ before
+    // signature_callback_modifier_.
+    callback = std::make_unique<ModifyingCallback>(
+        std::move(callback), &signature_callback_modifier_);
+  }
   if (!active_) {
     QUIC_LOG(INFO) << "Not active - directly calling delegate";
     delegate_->ComputeTlsSignature(server_address, client_address, hostname,
