@@ -156,6 +156,38 @@ TEST_F(LoadBalancerEncoderTest, BadServerIdLength) {
   EXPECT_FALSE(encoder->IsEncoding());
 }
 
+TEST_F(LoadBalancerEncoderTest, BadFixedNonceLength) {
+  TestLoadBalancerEncoderVisitor visitor;
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, &visitor, true);
+  ASSERT_TRUE(encoder.has_value());
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::CreateUnencrypted(1, 3, 4);
+  ASSERT_TRUE(config.has_value());
+  // Fixed nonce is 5 bytes, exceeding the configured nonce length of 4.
+  EXPECT_QUIC_BUG(EXPECT_FALSE(encoder->UpdateConfig(
+                      *config, MakeServerId(kServerId, 3),
+                      absl::string_view("\x01\x02\x03\x04\x05", 5))),
+                  "Fixed nonce length 5 is greater than configured value of 4");
+  EXPECT_FALSE(encoder->IsEncoding());
+  EXPECT_EQ(visitor.num_adds(), 0u);
+
+  // Also verify an existing config is left unchanged on failure.
+  EXPECT_TRUE(encoder->UpdateConfig(*config, MakeServerId(kServerId, 3)));
+  EXPECT_EQ(visitor.num_adds(), 1u);
+  std::optional<LoadBalancerConfig> next_config =
+      LoadBalancerConfig::Create(2, 3, 4, kKey);
+  ASSERT_TRUE(next_config.has_value());
+  EXPECT_QUIC_BUG(EXPECT_FALSE(encoder->UpdateConfig(
+                      *next_config, MakeServerId(kServerId, 3),
+                      absl::string_view("\x01\x02\x03\x04\x05", 5))),
+                  "Fixed nonce length 5 is greater than configured value of 4");
+  EXPECT_TRUE(encoder->IsEncoding());
+  EXPECT_FALSE(encoder->IsEncrypted());
+  EXPECT_EQ(visitor.num_adds(), 1u);
+  EXPECT_EQ(visitor.num_deletes(), 0u);
+}
+
 TEST_F(LoadBalancerEncoderTest, FailToUpdateConfigWithSameId) {
   TestLoadBalancerEncoderVisitor visitor;
   auto encoder = LoadBalancerEncoder::Create(random_, &visitor, true);
@@ -496,6 +528,192 @@ TEST_F(LoadBalancerEncoderTest, NonceIncrementsInNetworkByteOrder) {
   encoder->GenerateConnectionId();
   EXPECT_EQ(encoder->GenerateConnectionId(),
             QuicConnectionId({0x07, 0x67, 0x94, 0x7d, 0x29, 0xbe, 0x05, 0x4a}));
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNonceFullLength) {
+  static constexpr uint8_t kLocalServerId[] = {0x31, 0x44, 0x1a};
+  static constexpr absl::string_view kLocalKey =
+      "\xfd\xf7\x26\xa9\x89\x3e\xc0\x5c"
+      "\x06\x32\xd3\x95\x66\x80\xba\xf0";
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 3, 4, kLocalKey);
+  ASSERT_TRUE(config.has_value());
+  const QuicConnectionId expected(
+      {0x07, 0x67, 0x94, 0x7d, 0x29, 0xbe, 0x05, 0x4a});
+
+  // Exact nonce_len fixed_nonce overrides the random nonce completely.
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config,
+                                    LoadBalancerServerId(kLocalServerId),
+                                    absl::string_view("\x9c\x69\xc2\x75", 4)));
+  EXPECT_EQ(encoder->GenerateConnectionId(), expected);
+  EXPECT_TRUE(encoder->IsEncoding());
+  EXPECT_EQ(LoadBalancerEncoderPeer::GetOffsetFromSeed(*encoder), 1);
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNoncePartialUsesRandomRemainingBytes) {
+  const uint8_t raw_server_id[] = {0x31, 0x44, 0x1a};
+  const char raw_key[] = {
+      0xfd, 0xf7, 0x26, 0xa9, 0x89, 0x3e, 0xc0, 0x5c,
+      0x06, 0x32, 0xd3, 0x95, 0x66, 0x80, 0xba, 0xf0,
+  };
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 3, 4, absl::string_view(raw_key, 16));
+  ASSERT_TRUE(config.has_value());
+  const QuicConnectionId expected(
+      {0x07, 0x67, 0x94, 0x7d, 0x29, 0xbe, 0x05, 0x4a});
+
+  // Top 2 bytes of random value (0x1111) are replaced by fixed_nonce (0x9c69),
+  // while bottom 2 bytes (0xc275) are retained.
+  random_.AddNextValues(0xffffffffffffffff, 0x111111111111c275);
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config,
+                                    LoadBalancerServerId(raw_server_id),
+                                    absl::string_view("\x9c\x69", 2)));
+  EXPECT_EQ(encoder->GenerateConnectionId(), expected);
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNoncePartialLongerThanEightBytes) {
+  // Uses Appendix B.2 vector 3: server_id_len=9, nonce_len=9,
+  // nonce=ee080dbf48c0d1e55d.
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 9, 9, kKey);
+  ASSERT_TRUE(config.has_value());
+  const QuicConnectionId expected({0x12, 0x57, 0x79, 0xc9, 0xcc, 0x86, 0xbe,
+                                   0xb3, 0xa3, 0xa4, 0xa3, 0xca, 0x96, 0xfc,
+                                   0xe4, 0xbf, 0xe0, 0xcd, 0xbc});
+
+  // Fix the 3 most significant bytes (ee080d); bottom 6 bytes (bf48c0d1e55d)
+  // come from random_.
+  random_.AddNextValues(0xffffffffffffffff, 0xffffbf48c0d1e55d);
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config, MakeServerId(kServerId, 9),
+                                    absl::string_view("\xee\x08\x0d", 3)));
+  EXPECT_EQ(encoder->GenerateConnectionId(), expected);
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNonceCarriesAndWrapsAcrossFullNonceLen) {
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 3, 4, kKey);
+  ASSERT_TRUE(config.has_value());
+  const LoadBalancerServerId server_id = MakeServerId(kServerId, 3);
+
+  // Initialize nonce to 0x1234ffff (fixed_nonce = 0x1234, random low = 0xffff).
+  random_.AddNextValues(0, 0x0000ffff);
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config, server_id,
+                                    absl::string_view("\x12\x34", 2)));
+
+  // Reference encoder starting at 0x12350000 via full fixed_nonce.
+  std::optional<LoadBalancerEncoder> reference_carry =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(reference_carry.has_value());
+  EXPECT_TRUE(reference_carry->UpdateConfig(
+      *config, server_id, absl::string_view("\x12\x35\x00\x00", 4)));
+
+  // First CID uses 0x1234ffff; second CID carries into fixed bytes ->
+  // 0x12350000.
+  encoder->GenerateConnectionId();
+  EXPECT_EQ(encoder->GenerateConnectionId(),
+            reference_carry->GenerateConnectionId());
+
+  // Full fixed_nonce of 0xffffffff wraps to 0x00000000 on next CID.
+  std::optional<LoadBalancerEncoder> wrap_encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(wrap_encoder.has_value());
+  EXPECT_TRUE(wrap_encoder->UpdateConfig(
+      *config, server_id, absl::string_view("\xff\xff\xff\xff", 4)));
+  std::optional<LoadBalancerEncoder> zero_encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(zero_encoder.has_value());
+  EXPECT_TRUE(zero_encoder->UpdateConfig(
+      *config, server_id, absl::string_view("\x00\x00\x00\x00", 4)));
+
+  wrap_encoder->GenerateConnectionId();
+  EXPECT_TRUE(wrap_encoder->IsEncoding());
+  EXPECT_EQ(wrap_encoder->GenerateConnectionId(),
+            zero_encoder->GenerateConnectionId());
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNonceEmbeddedNulAndHighBitBytes) {
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 3, 4, kKey);
+  ASSERT_TRUE(config.has_value());
+  const LoadBalancerServerId server_id = MakeServerId(kServerId, 3);
+
+  // Reference encoder with random nonce 0x00ff8000.
+  random_.AddNextValues(0, 0x00ff8000);
+  std::optional<LoadBalancerEncoder> reference =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(reference.has_value());
+  EXPECT_TRUE(reference->UpdateConfig(*config, server_id));
+
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config, server_id,
+                                    absl::string_view("\x00\xff\x80\x00", 4)));
+  EXPECT_EQ(encoder->GenerateConnectionId(), reference->GenerateConnectionId());
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNonceUnencryptedStillHashesFullNonce) {
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::CreateUnencrypted(0, 3, 4);
+  ASSERT_TRUE(config.has_value());
+  const LoadBalancerServerId server_id = MakeServerId(kServerId, 3);
+  const QuicConnectionId expected(
+      {0x07, 0xed, 0x79, 0x3a, 0x80, 0x49, 0x71, 0x8a});
+
+  random_.AddNextValues(0, 0xdead0dbf);
+  std::optional<LoadBalancerEncoder> encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true, 8);
+  ASSERT_TRUE(encoder.has_value());
+  EXPECT_TRUE(encoder->UpdateConfig(*config, server_id,
+                                    absl::string_view("\xee\x08", 2)));
+  EXPECT_EQ(encoder->GenerateConnectionId(), expected);
+}
+
+TEST_F(LoadBalancerEncoderTest, FixedNonceSixteenBytes) {
+  std::optional<LoadBalancerConfig> config =
+      LoadBalancerConfig::Create(0, 1, 16, kKey);
+  ASSERT_TRUE(config.has_value());
+  const uint8_t server_id[] = {0x3e};
+
+  // Partial 1-byte fixed_nonce with 15 random bytes (random_bits = 120).
+  random_.AddNextValues(0xff02030405060708, 0x090a0b0c0d0e0f10);
+  std::optional<LoadBalancerEncoder> partial_encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true);
+  ASSERT_TRUE(partial_encoder.has_value());
+  EXPECT_TRUE(partial_encoder->UpdateConfig(*config, MakeServerId(server_id, 1),
+                                            absl::string_view("\x01", 1)));
+
+  // Full 16-byte fixed_nonce.
+  constexpr absl::string_view kFullFixed(
+      "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", 16);
+  std::optional<LoadBalancerEncoder> full_encoder =
+      LoadBalancerEncoder::Create(random_, nullptr, true);
+  ASSERT_TRUE(full_encoder.has_value());
+  EXPECT_TRUE(full_encoder->UpdateConfig(*config, MakeServerId(server_id, 1),
+                                         kFullFixed));
+
+  // Reference encoder with identical 128-bit random nonce.
+  random_.AddNextValues(0x0102030405060708, 0x090a0b0c0d0e0f10);
+  std::optional<LoadBalancerEncoder> reference =
+      LoadBalancerEncoder::Create(random_, nullptr, true);
+  ASSERT_TRUE(reference.has_value());
+  EXPECT_TRUE(reference->UpdateConfig(*config, MakeServerId(server_id, 1)));
+
+  const QuicConnectionId expected = reference->GenerateConnectionId();
+  EXPECT_EQ(partial_encoder->GenerateConnectionId(), expected);
+  EXPECT_EQ(full_encoder->GenerateConnectionId(), expected);
 }
 
 }  // namespace

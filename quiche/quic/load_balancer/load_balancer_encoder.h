@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "absl/numeric/int128.h"
+#include "absl/strings/string_view.h"
 #include "quiche/quic/core/connection_id_generator.h"
 #include "quiche/quic/core/crypto/quic_random.h"
 #include "quiche/quic/core/quic_connection_id.h"
@@ -98,12 +99,20 @@ class QUIC_EXPORT_PRIVATE LoadBalancerEncoder
 
   // Attempts to replace the current config and server_id with |config| and
   // |server_id|. If the length |server_id| does not match the server_id_length
-  // of |config| or the ID of |config| matches the ID of the current config,
-  // returns false and leaves the current config unchanged. Otherwise, returns
-  // true. When the encoder runs out of nonces, it will delete the config and
-  // begin generating unroutable connection IDs.
+  // of |config|, the ID of |config| matches the ID of the current config, or
+  // |nonce_prefix| is longer than |config.nonce_len()|, returns false and
+  // leaves the current config unchanged. Otherwise, returns true. When the
+  // encoder runs out of nonces, it will delete the config and begin generating
+  // unroutable connection IDs.
+  // If |nonce_prefix| is non-empty, the most significant bytes of the initial
+  // nonce (immediately following the server ID in plaintext) match
+  // |nonce_prefix|, and any remaining bytes of the nonce are randomly assigned.
+  // Subsequent connection IDs increment and carry across the full nonce length.
+  // This can be useful for implementations with measures to avoid nonce reuse
+  // across reboots.
   bool UpdateConfig(const LoadBalancerConfig& config,
-                    LoadBalancerServerId server_id);
+                    LoadBalancerServerId server_id,
+                    absl::string_view nonce_prefix = "");
 
   // Delete the current config and generate unroutable connection IDs from now
   // on.

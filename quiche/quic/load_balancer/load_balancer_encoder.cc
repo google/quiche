@@ -4,6 +4,7 @@
 
 #include "quiche/quic/load_balancer/load_balancer_encoder.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -40,7 +41,8 @@ std::optional<LoadBalancerEncoder> LoadBalancerEncoder::Create(
 }
 
 bool LoadBalancerEncoder::UpdateConfig(const LoadBalancerConfig& config,
-                                       const LoadBalancerServerId server_id) {
+                                       const LoadBalancerServerId server_id,
+                                       const absl::string_view nonce_prefix) {
   if (config_.has_value() && config_->config_id() == config.config_id()) {
     QUIC_BUG(quic_bug_435375038_02)
         << "Attempting to change config with same ID";
@@ -51,6 +53,13 @@ bool LoadBalancerEncoder::UpdateConfig(const LoadBalancerConfig& config,
         << "Server ID length " << static_cast<int>(server_id.length())
         << " does not match configured value of "
         << static_cast<int>(config.server_id_len());
+    return false;
+  }
+  if (nonce_prefix.size() > config.nonce_len()) {
+    QUIC_BUG(quic_bug_435375038_06)
+        << "Fixed nonce length " << nonce_prefix.size()
+        << " is greater than configured value of "
+        << static_cast<int>(config.nonce_len());
     return false;
   }
   if (visitor_ != nullptr) {
@@ -68,8 +77,18 @@ bool LoadBalancerEncoder::UpdateConfig(const LoadBalancerConfig& config,
     nonce_mask_ =
         (static_cast<absl::uint128>(1) << (config.nonce_len() * 8)) - 1;
   }
-  seed_ = absl::MakeUint128(random_.RandUint64(), random_.RandUint64()) &
-          nonce_mask_;
+  const uint64_t hi = random_.RandUint64();
+  const uint64_t lo = random_.RandUint64();
+  seed_ = absl::MakeUint128(hi, lo) & nonce_mask_;
+  // Overwrite the most significant bytes of the random nonce with
+  // |nonce_prefix|.
+  int shift = config.nonce_len() * 8;
+  for (const char c : nonce_prefix) {
+    shift -= 8;
+    seed_ &= ~(static_cast<absl::uint128>(0xff) << shift);
+    // Cast through uint8_t so bytes >= 0x80 are not sign-extended.
+    seed_ |= static_cast<absl::uint128>(static_cast<uint8_t>(c)) << shift;
+  }
   next_nonce_ = seed_;
 
   connection_id_lengths_[config.config_id()] = config.total_len();
