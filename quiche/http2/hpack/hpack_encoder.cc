@@ -14,6 +14,7 @@
 
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "quiche/http2/hpack/hpack_constants.h"
 #include "quiche/http2/hpack/hpack_header_table.h"
 #include "quiche/http2/hpack/hpack_output_stream.h"
@@ -119,6 +120,43 @@ std::string HpackEncoder::EncodeHeaderBlock(
 
   RepresentationIterator iter(pseudo_headers, regular_headers);
   return EncodeRepresentations(&iter);
+}
+
+std::string HpackEncoder::EncodeHeaderList(
+    absl::Span<const Representation> headers) {
+  Representations pseudo_headers;
+  Representations regular_headers;
+  SplitHeaderList(headers, &pseudo_headers, &regular_headers);
+  RepresentationIterator iter(pseudo_headers, regular_headers);
+  return EncodeRepresentations(&iter);
+}
+
+void HpackEncoder::SplitHeaderList(absl::Span<const Representation> headers,
+                                   Representations* pseudo_headers,
+                                   Representations* regular_headers) const {
+  size_t pseudo_header_count = 0;
+  for (const Representation& header : headers) {
+    if (!header.first.empty() && header.first[0] == kPseudoHeaderPrefix) {
+      ++pseudo_header_count;
+    }
+  }
+  pseudo_headers->reserve(pseudo_header_count);
+  // Crumbled cookies can add more fields.
+  regular_headers->reserve(headers.size() - pseudo_header_count);
+  for (const Representation& header : headers) {
+    const absl::string_view name = header.first;
+    if (name == "cookie") {
+      if (crumble_cookies_) {
+        CookieToCrumbs(header, regular_headers);
+      } else {
+        regular_headers->push_back(header);
+      }
+    } else if (!name.empty() && name[0] == kPseudoHeaderPrefix) {
+      pseudo_headers->push_back(header);
+    } else {
+      regular_headers->push_back(header);
+    }
+  }
 }
 
 void HpackEncoder::ApplyHeaderTableSizeSetting(size_t size_setting) {
@@ -298,6 +336,9 @@ class HpackEncoder::Encoderator : public ProgressiveEncoder {
  public:
   Encoderator(const quiche::HttpHeaderBlock& header_set, HpackEncoder* encoder);
   Encoderator(const Representations& representations, HpackEncoder* encoder);
+  // Takes fields already split by SplitHeaderList().
+  Encoderator(Representations pseudo_headers, Representations regular_headers,
+              HpackEncoder* encoder);
 
   // Encoderator is neither copyable nor movable.
   Encoderator(const Encoderator&) = delete;
@@ -362,6 +403,19 @@ HpackEncoder::Encoderator::Encoderator(const Representations& representations,
   encoder_->MaybeEmitTableSize();
 }
 
+HpackEncoder::Encoderator::Encoderator(Representations pseudo_headers,
+                                       Representations regular_headers,
+                                       HpackEncoder* encoder)
+    : encoder_(encoder),
+      pseudo_headers_(std::move(pseudo_headers)),
+      regular_headers_(std::move(regular_headers)),
+      has_next_(true) {
+  header_it_ = std::make_unique<RepresentationIterator>(pseudo_headers_,
+                                                        regular_headers_);
+
+  encoder_->MaybeEmitTableSize();
+}
+
 std::string HpackEncoder::Encoderator::Next(size_t max_encoded_bytes) {
   QUICHE_BUG_IF(spdy_bug_61_1, !has_next_)
       << "Encoderator::Next called with nothing left to encode.";
@@ -394,6 +448,16 @@ std::string HpackEncoder::Encoderator::Next(size_t max_encoded_bytes) {
 std::unique_ptr<HpackEncoder::ProgressiveEncoder> HpackEncoder::EncodeHeaderSet(
     const quiche::HttpHeaderBlock& header_set) {
   return std::make_unique<Encoderator>(header_set, this);
+}
+
+std::unique_ptr<HpackEncoder::ProgressiveEncoder>
+HpackEncoder::EncodeHeaderListProgressively(
+    absl::Span<const Representation> headers) {
+  Representations pseudo_headers;
+  Representations regular_headers;
+  SplitHeaderList(headers, &pseudo_headers, &regular_headers);
+  return std::make_unique<Encoderator>(std::move(pseudo_headers),
+                                       std::move(regular_headers), this);
 }
 
 std::unique_ptr<HpackEncoder::ProgressiveEncoder>
