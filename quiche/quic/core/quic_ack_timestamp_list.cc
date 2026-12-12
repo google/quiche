@@ -10,6 +10,7 @@
 
 #include "absl/types/span.h"
 #include "quiche/quic/core/frames/quic_ack_frame.h"
+#include "quiche/quic/core/quic_constants.h"
 #include "quiche/quic/core/quic_data_writer.h"
 #include "quiche/quic/core/quic_packet_number.h"
 #include "quiche/quic/core/quic_time.h"
@@ -17,6 +18,7 @@
 #include "quiche/quic/platform/api/quic_bug_tracker.h"
 #include "quiche/quic/platform/api/quic_logging.h"
 #include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/quiche_endian.h"
 
 namespace quic {
 
@@ -24,6 +26,12 @@ namespace {
 
 // The maximum exponent allowed by the specification.
 constexpr uint32_t kMaxExponent = 20;
+
+// The maximum value that fits into a single-byte QUIC varint62 (2^6 - 1).
+constexpr uint64_t kMaxSingleByteVarint = 63;
+static_assert(QuicAckTimestampList::kMaxTimestamps <= kMaxSingleByteVarint);
+static_assert(kMaxReceiveTimestampsToSend <=
+              QuicAckTimestampList::kMaxTimestamps);
 
 // TimestampDeltaEncoder wraps the timestamp delta encoding parameters
 // (`exponent`) to improve readability via Encode/Decode methods.
@@ -50,13 +58,40 @@ QuicByteCount VarintSize(uint64_t value) {
   return static_cast<QuicByteCount>(QuicDataWriter::GetVarInt62Len(value));
 }
 
+// Writes `0` as a single-byte varint62 and records the offset where it was
+// written.  Returns false on error.
+[[nodiscard]] bool WriteZeroVarint(QuicDataWriter& writer, size_t& offset) {
+  offset = writer.length();
+  return writer.WriteVarInt62(0);
+}
+
+// Increments a single-byte varint62 previously written at `offset` by 1.
+// Returns false on error.
+[[nodiscard]] bool IncrementSingleByteVarint(QuicDataWriter& writer,
+                                             size_t offset) {
+  if (offset >= writer.length()) {
+    QUIC_LOG(DFATAL) << "Offset " << offset
+                     << " is out of bounds for writer of length "
+                     << writer.length();
+    return false;
+  }
+  char& target = writer.data()[offset];
+  if (static_cast<uint8_t>(target) >= kMaxSingleByteVarint) {
+    QUIC_LOG(DFATAL) << "Incrementing a single-byte varint would result in it "
+                        "going out of range";
+    return false;
+  }
+  ++target;
+  return true;
+}
+
 }  // namespace
 
 QuicAckTimestampList::QuicAckTimestampList(const QuicAckFrame& ack,
                                            uint32_t max_ack_count,
                                            uint32_t exponent)
-    : timestamps_(
-          std::min<size_t>(ack.received_packet_times.size(), max_ack_count)) {
+    : timestamps_(std::min<size_t>(
+          {ack.received_packet_times.size(), max_ack_count, kMaxTimestamps})) {
   if (exponent > kMaxExponent) {
     error_ =
         "The specified exponent exceeds the one allowed by the specification";
@@ -134,12 +169,13 @@ QuicByteCount QuicAckTimestampList::MaxEncodedSize() const {
     return 0;
   }
 
-  QuicByteCount total_size = 0;
-  total_size += VarintSize(ranges_.size());
+  QUICHE_DCHECK_LE(ranges_.size(), kMaxSingleByteVarint);
+  QuicByteCount total_size = quiche::VARIABLE_LENGTH_INTEGER_LENGTH_1;
   for (const TimestampRange& range : ranges_) {
     QUICHE_DCHECK_GE(range.timestamp_count, 1u);
+    QUICHE_DCHECK_LE(range.timestamp_count - 1, kMaxSingleByteVarint);
     total_size += VarintSize(range.delta_from_largest_acked);
-    total_size += VarintSize(range.timestamp_count - 1);
+    total_size += quiche::VARIABLE_LENGTH_INTEGER_LENGTH_1;
   }
   // Every element in `timestamps_` belongs to exactly one TimestampRange.
   for (const uint64_t timestamp : timestamps_) {
@@ -149,57 +185,20 @@ QuicByteCount QuicAckTimestampList::MaxEncodedSize() const {
 }
 
 [[nodiscard]] bool QuicAckTimestampList::Write(QuicDataWriter& writer) const {
-  FixedIntEncoding encoding;
-  // Serialize the ACK timestamp list as a uint64_t array, truncating it as
-  // necessary.
-  if (!Encode(writer.remaining(), encoding)) {
-    return false;
-  }
-  // Convert `unit64_t`s into varint62.
-  for (const uint64_t num : encoding) {
-    if (!writer.WriteVarInt62(num)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-[[nodiscard]] bool QuicAckTimestampList::Encode(
-    const QuicByteCount max_size, FixedIntEncoding& encoded) const {
   if (!error_.empty()) {
-    QUIC_LOG(DFATAL) << "Encode() called when error() is non-empty";
-    return false;
-  }
-  if (max_size == 0) {
-    // `QuicFramer` enforces this by adding one byte to the minimum ACK size if
-    // timestamps are enabled.
-    QUIC_LOG(DFATAL) << "Encode() requires at least one byte to be available";
+    QUIC_LOG(DFATAL) << "Write() called when error() is non-empty";
     return false;
   }
 
-  // Pre-allocate memory assuming we will be able to write the entire range.
-  encoded.reserve(1 + ranges_.size() * 2 + timestamps_.size());
-
-  // `pending_size` represents the pessimistic estimate of how many bytes does
-  // the ACK timestamp block consume so far.  "Pessimistic" here means that all
-  // counts are assumed to be their largest possible value (which can
-  // potentially end up smaller due to truncation).
-  //
-  // Every write below (except the first one) is structured as follows:
-  //   - Add pessimistic estimate of bytes required to `pending_size`.
-  //   - Terminate if `pending_size` exceeds `max_size`.
-  //   - Append the actual data to `encoded`.
-  //   - Update the appropriate counter.
-  QuicByteCount pending_size = 0;
-
-  pending_size += VarintSize(ranges_.size());
-  encoded.push_back(0);
-  if (pending_size > max_size) {
-    // Since we have at least one byte available per the check above, write a
-    // zero range count.
-    return true;
+  // The code below assumes both the range and the timestamp counts fit into a
+  // single byte; it writes `0` as a placeholder value, and increments it as it
+  // goes.
+  size_t range_count_offset = 0;
+  if (!WriteZeroVarint(writer, range_count_offset)) {
+    // `QuicFramer` enforces there is always a single byte available by adding
+    // one byte to the minimum ACK size if timestamps are enabled.
+    return false;
   }
-  size_t range_count_offset = encoded.size() - 1;
 
   for (const TimestampRange& range : ranges_) {
     const absl::Span<const uint64_t> timestamps_in_range(
@@ -211,26 +210,31 @@ QuicByteCount QuicAckTimestampList::MaxEncodedSize() const {
 
     // Atomically write the range header and the first timestamp, since an empty
     // range is generally unhelpful.
-    pending_size += VarintSize(range.delta_from_largest_acked) +
-                    VarintSize(range.timestamp_count - 1) +
-                    VarintSize(timestamps_in_range[0]);
-    if (pending_size > max_size) {
+    const QuicByteCount min_range_size =
+        VarintSize(range.delta_from_largest_acked) +
+        quiche::VARIABLE_LENGTH_INTEGER_LENGTH_1 +
+        VarintSize(timestamps_in_range[0]);
+    if (writer.remaining() < min_range_size) {
       return true;
     }
-    encoded.push_back(range.delta_from_largest_acked);
-    encoded.push_back(0);
-    size_t timestamp_count_offset = encoded.size() - 1;
-    encoded.push_back(timestamps_in_range[0]);
-    ++encoded[range_count_offset];
+    size_t timestamp_count_offset = 0;
+    if (!writer.WriteVarInt62(range.delta_from_largest_acked) ||
+        !WriteZeroVarint(writer, timestamp_count_offset) ||
+        !writer.WriteVarInt62(timestamps_in_range[0]) ||
+        !IncrementSingleByteVarint(writer, range_count_offset)) {
+      return false;
+    }
 
-    // Write the rest of the range.
+    // Write the rest of the range, stopping as soon as the next timestamp does
+    // not fit.
     for (const uint64_t timestamp : timestamps_in_range.subspan(1)) {
-      pending_size += VarintSize(timestamp);
-      if (pending_size > max_size) {
+      if (writer.remaining() < VarintSize(timestamp)) {
         return true;
       }
-      encoded.push_back(timestamp);
-      ++encoded[timestamp_count_offset];
+      if (!writer.WriteVarInt62(timestamp) ||
+          !IncrementSingleByteVarint(writer, timestamp_count_offset)) {
+        return false;
+      }
     }
   }
 

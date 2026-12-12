@@ -7810,8 +7810,8 @@ TEST_P(QuicFramerTest, ProcessIetfAckReceiveTimestampsExceedsMaxTimestamps) {
             framer_.detailed_error());
 }
 
-// If there's insufficient room for IETF ack receive timestamps, don't write any
-// timestamp ranges.
+// If there is insufficient room in the packet for all IETF ACK receive
+// timestamps, truncate older timestamps so the newest ones still fit.
 TEST_P(QuicFramerTest, IetfAckReceiveTimestampsTruncate) {
   if (!VersionIsIetfQuic(framer_.transport_version())) {
     return;
@@ -7819,8 +7819,9 @@ TEST_P(QuicFramerTest, IetfAckReceiveTimestampsTruncate) {
   framer_.InstallDecrypter(ENCRYPTION_FORWARD_SECURE,
                            std::make_unique<StrictTaggingDecrypter>(/*key=*/0));
   framer_.SetKeyUpdateSupportForConnection(true);
-  framer_.set_local_max_receive_timestamps_per_ack(8192);
-  framer_.set_peer_max_receive_timestamps_per_ack(8192);
+  constexpr uint32_t kNumTimestamps = 32;
+  framer_.set_local_max_receive_timestamps_per_ack(kNumTimestamps);
+  framer_.set_peer_max_receive_timestamps_per_ack(kNumTimestamps);
   framer_.set_local_receive_timestamps_exponent(3);
   framer_.set_peer_receive_timestamps_exponent(3);
 
@@ -7831,18 +7832,38 @@ TEST_P(QuicFramerTest, IetfAckReceiveTimestampsTruncate) {
   header.version_flag = false;
   header.packet_number = kPacketNumber;
 
-  // Use kSmallLargestObserved to make this test finished in a short time.
   QuicAckFrame ack_frame = InitAckFrame(kSmallLargestObserved);
-  for (QuicPacketNumber i(1); i <= kSmallLargestObserved; i += 2) {
+  for (uint32_t i = 0; i < kNumTimestamps; ++i) {
+    // Non-contiguous packet numbers so each timestamp forms its own range.
+    const QuicPacketNumber pn =
+        kSmallLargestObserved - 2 * (kNumTimestamps - 1 - i);
     ack_frame.received_packet_times.push_back(
-        {i, CreationTimePlus((0x29ff << 3))});
+        {pn, CreationTimePlus((0x29ff << 3))});
   }
 
   ack_frame.ack_delay_time = QuicTime::Delta::Zero();
   QuicFrames frames = {QuicFrame(&ack_frame)};
 
-  std::unique_ptr<QuicPacket> data(BuildDataPacket(header, frames));
+  // Constrain the packet size between the minimum ACK frame size (0 timestamps)
+  // and the full un-truncated size (all kNumTimestamps timestamps) so the
+  // framer must truncate the timestamp list to fit.
+  const size_t header_size =
+      GetPacketHeaderSize(framer_.transport_version(), header);
+  const size_t full_frame_size = framer_.GetSerializedFrameLength(
+      frames[0], kMaxOutgoingPacketSize, /*first_frame=*/true,
+      /*last_frame=*/true, header.packet_number_length);
+  const size_t min_frame_size = QuicFramer::GetMinAckFrameSize(
+      framer_.transport_version(), ack_frame,
+      framer_.local_ack_delay_exponent(),
+      /*use_ietf_ack_with_receive_timestamp=*/true);
+  ASSERT_GT(full_frame_size, min_frame_size);
+  const size_t truncated_packet_size =
+      header_size + (min_frame_size + full_frame_size) / 2;
+
+  std::unique_ptr<QuicPacket> data(
+      BuildDataPacket(header, frames, truncated_packet_size));
   ASSERT_TRUE(data != nullptr);
+  EXPECT_LE(data->length(), truncated_packet_size);
   std::unique_ptr<QuicEncryptedPacket> encrypted(
       EncryptPacketWithTagAndPhase(*data, 0, false));
   ASSERT_TRUE(encrypted);
@@ -7852,8 +7873,7 @@ TEST_P(QuicFramerTest, IetfAckReceiveTimestampsTruncate) {
 
   const QuicAckFrame& frame = *visitor_.ack_frames_[0];
   EXPECT_FALSE(frame.received_packet_times.empty());
-  EXPECT_LT(frame.received_packet_times.size(),
-            ack_frame.received_packet_times.size());
+  EXPECT_LT(frame.received_packet_times.size(), kNumTimestamps);
   EXPECT_EQ(frame.received_packet_times.front().first,
             ack_frame.received_packet_times.back().first);
 }

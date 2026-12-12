@@ -17,6 +17,7 @@
 #include "quiche/quic/core/crypto/null_encrypter.h"
 #include "quiche/quic/core/frames/quic_ack_frame.h"
 #include "quiche/quic/core/frames/quic_frame.h"
+#include "quiche/quic/core/quic_ack_timestamp_list.h"
 #include "quiche/quic/core/quic_constants.h"
 #include "quiche/quic/core/quic_data_writer.h"
 #include "quiche/quic/core/quic_error_codes.h"
@@ -203,9 +204,11 @@ void TimestampsRoundTrip(const std::vector<ReceivedPacket>& received,
   ASSERT_EQ(framers.receiver().error(), QUIC_NO_ERROR);
 
   // The receiver gets the newest timestamps first.  Truncation, whether due to
-  // `max_timestamps` or to the lack of space, drops the oldest ones.
+  // `max_timestamps`, `QuicAckTimestampList::kMaxTimestamps`, or the lack of
+  // space, drops the oldest ones.
   const PacketTimeVector& parsed = framers.received_timestamps();
-  const size_t max_count = std::min<size_t>(sent.size(), max_timestamps);
+  const size_t max_count = std::min<size_t>(
+      {sent.size(), max_timestamps, QuicAckTimestampList::kMaxTimestamps});
   ASSERT_LE(parsed.size(), max_count);
   if (frame_size < available_space) {
     // The frame fit without being truncated to the available space.

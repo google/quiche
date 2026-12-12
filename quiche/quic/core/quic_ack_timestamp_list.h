@@ -22,6 +22,10 @@ namespace quic {
 // (draft-ietf-quic-receive-ts-04) in a form suitable for serialization.
 class QUICHE_EXPORT QuicAckTimestampList {
  public:
+  // Due to the way the serialization is implemented, the number of timestamps
+  // has to fit into a single-byte RFC 9000 varint.
+  static constexpr uint32_t kMaxTimestamps = 63;
+
   // Constructs the ACK timestamp list from the provided `ack` frame.  If an
   // error is encountered, `error()` will be set to a non-empty string.
   explicit QuicAckTimestampList(const QuicAckFrame& ack, uint32_t max_ack_count,
@@ -51,15 +55,6 @@ class QUICHE_EXPORT QuicAckTimestampList {
     uint32_t first_timestamp;
     uint32_t timestamp_count;
   };
-
-  // `FixedIntEncoding` represents a final encoding of the ACK block, except
-  // instead of varint62, uint64_t is used.
-  using FixedIntEncoding = absl::InlinedVector<uint64_t, 32>;
-
-  // Serializes the timestamp list into memory as an array of 64-bit integers
-  // rather than 62-bit varints.
-  [[nodiscard]] bool Encode(QuicByteCount max_size,
-                            FixedIntEncoding& encoded) const;
 
   // Timestamp ranges, in the order they would be encoded on the wire.
   absl::InlinedVector<TimestampRange, 2> ranges_;

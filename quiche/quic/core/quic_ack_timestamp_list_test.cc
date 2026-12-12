@@ -382,5 +382,121 @@ TEST_F(QuicAckTimestampListTest, UnacknowledgedPacketTriggersQuicBug) {
       "Sending receive timestamp for unacknowledged packet 90");
 }
 
+// Timestamps beyond `kMaxTimestamps` (63) are dropped from the oldest end so
+// that Additional Timestamp Delta Count always fits in a single-byte varint.
+TEST_F(QuicAckTimestampListTest, SingleByteVarintCapSingleRange) {
+  constexpr uint64_t kTotalPackets = 70;
+  ack_.largest_acked = QuicPacketNumber(kTotalPackets);
+  for (uint64_t pn = 1; pn <= kTotalPackets; ++pn) {
+    ack_.received_packet_times.push_back(
+        {QuicPacketNumber(pn), TimePlus(pn * 10)});
+  }
+
+  QuicAckTimestampList list(ack_, /*max_ack_count=*/100, /*exponent=*/0);
+  EXPECT_EQ(list.error(), "");
+
+  // Expect the 63 newest timestamps (packets 70 down to 8):
+  //   Range count = 1 (0x01)
+  //   Delta largest acked = 0 (0x00)
+  //   Additional count = 62 (0x3e)
+  //   First delta = 700 (0x42bc), followed by 62 deltas of 10 (0x0a).
+  std::string expected_hex = "01003e42bc";
+  for (uint32_t i = 1; i < QuicAckTimestampList::kMaxTimestamps; ++i) {
+    expected_hex += "0a";
+  }
+  ExpectBinaryEncoding(list, expected_hex);
+}
+
+// Disjoint timestamps beyond `kMaxTimestamps` (63) are capped so that
+// Timestamp Range Count always fits in a single-byte varint.
+TEST_F(QuicAckTimestampListTest, SingleByteVarintCapMultipleRanges) {
+  constexpr uint64_t kTotalPackets = 70;
+  ack_.largest_acked = QuicPacketNumber(kTotalPackets * 2);
+  for (uint64_t i = 1; i <= kTotalPackets; ++i) {
+    ack_.received_packet_times.push_back(
+        {QuicPacketNumber(i * 2), TimePlus(i * 10)});
+  }
+
+  QuicAckTimestampList list(ack_, /*max_ack_count=*/100, /*exponent=*/0);
+  EXPECT_EQ(list.error(), "");
+
+  // Expect 63 single-timestamp ranges (packets 140, 138, ..., 16).
+  std::string expected;
+  expected.resize(list.MaxEncodedSize());
+  QuicDataWriter expected_writer(expected.size(), expected.data());
+  ASSERT_TRUE(expected_writer.WriteVarInt62(63));
+  for (uint64_t k = 0; k < 63; ++k) {
+    ASSERT_TRUE(expected_writer.WriteVarInt62(k * 2));
+    ASSERT_TRUE(expected_writer.WriteVarInt62(0));
+    ASSERT_TRUE(expected_writer.WriteVarInt62(k == 0 ? 700 : 10));
+  }
+  ASSERT_EQ(expected_writer.remaining(), 0u);
+
+  ExpectBinaryEncoding(list, absl::BytesToHexString(expected));
+}
+
+// Incrementing single-byte count fields in place must respect a non-zero
+// starting offset in `writer` and leave already-written prefix bytes intact.
+TEST_F(QuicAckTimestampListTest, WriteWithExistingPrefixInWriter) {
+  ack_.largest_acked = QuicPacketNumber(100);
+  ack_.received_packet_times = {
+      {QuicPacketNumber(90), TimePlus(5)},
+      {QuicPacketNumber(99), TimePlus(10)},
+      {QuicPacketNumber(100), TimePlus(20)},
+  };
+
+  QuicAckTimestampList list(ack_, /*max_ack_count=*/10, /*exponent=*/0);
+  EXPECT_EQ(list.error(), "");
+  ASSERT_EQ(list.MaxEncodedSize(), 8u);
+
+  // Full write after a 4-byte prefix.
+  {
+    std::string buffer(4 + list.MaxEncodedSize(), '\0');
+    QuicDataWriter writer(buffer.size(), buffer.data());
+    ASSERT_TRUE(writer.WriteUInt32(0xdeadbeef));
+    EXPECT_TRUE(list.Write(writer));
+    EXPECT_EQ(writer.remaining(), 0u);
+    EXPECT_EQ(absl::BytesToHexString(buffer), "deadbeef020001140a0a0005");
+  }
+
+  // Truncated write after a 4-byte prefix (only Range 1 fits).
+  {
+    std::string buffer(4 + 5, '\0');
+    QuicDataWriter writer(buffer.size(), buffer.data());
+    ASSERT_TRUE(writer.WriteUInt32(0xdeadbeef));
+    EXPECT_TRUE(list.Write(writer));
+    EXPECT_EQ(writer.remaining(), 0u);
+    EXPECT_EQ(absl::BytesToHexString(buffer), "deadbeef010001140a");
+  }
+}
+
+// Truncating mid-range must stop serialization immediately and not write a
+// subsequent smaller range that would otherwise fit in the remaining space.
+TEST_F(QuicAckTimestampListTest,
+       TruncationMidRangeDoesNotWriteSubsequentRange) {
+  ack_.largest_acked = QuicPacketNumber(100);
+  ack_.received_packet_times = {
+      // Range 2 (3 bytes total: delta_largest=10, count=0, delta=1).
+      {QuicPacketNumber(90), TimePlus(99)},
+      // Range 1: first delta is 100100 (4 bytes), second delta is 100000 (4
+      // bytes).
+      {QuicPacketNumber(99), TimePlus(100)},
+      {QuicPacketNumber(100), TimePlus(100100)},
+  };
+
+  QuicAckTimestampList list(ack_, /*max_ack_count=*/10, /*exponent=*/0);
+  EXPECT_EQ(list.error(), "");
+
+  // 7 bytes cover range count (1) + Range 1 header (2) + packet 100 (4).
+  // The remaining 3 bytes are too small for packet 99 (4 bytes), and must not
+  // be used to emit Range 2 (3 bytes).
+  std::string buffer(10, '\0');
+  QuicDataWriter writer(buffer.size(), buffer.data());
+  EXPECT_TRUE(list.Write(writer));
+  EXPECT_EQ(writer.length(), 7u);
+  EXPECT_EQ(absl::BytesToHexString(absl::string_view(buffer.data(), 7)),
+            "01000080018704");
+}
+
 }  // namespace
 }  // namespace quic::test
