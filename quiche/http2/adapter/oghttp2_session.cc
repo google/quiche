@@ -864,26 +864,25 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
                       << " which is ready to write!";
     return SendResult::SEND_OK;
   }
-  StreamState& state = it->second;
   auto reset_it = streams_reset_.find(stream_id);
   if (reset_it != streams_reset_.end()) {
     // The stream has been reset; there's no point in sending DATA or trailing
     // HEADERS.
-    AbandonData(state);
-    state.trailers = nullptr;
+    AbandonData(it->second);
+    it->second.trailers = nullptr;
     return SendResult::SEND_OK;
   }
 
   SendResult connection_can_write = SendResult::SEND_OK;
-  if (!IsReadyToWriteData(state)) {
+  if (!IsReadyToWriteData(it->second)) {
     // No data to send, but there might be trailers.
-    if (state.trailers != nullptr) {
+    if (it->second.trailers != nullptr) {
       // Trailers will include END_STREAM, so the data source can be discarded.
       // Since data_deferred is true, there is no data waiting to be flushed for
       // this stream.
-      AbandonData(state);
-      auto block_ptr = std::move(state.trailers);
-      if (state.half_closed_local) {
+      AbandonData(it->second);
+      auto block_ptr = std::move(it->second.trailers);
+      if (it->second.half_closed_local) {
         QUICHE_LOG(ERROR) << "Sent fin; can't send trailers.";
 
         // TODO(birenroy,diannahu): Consider queuing a RST_STREAM INTERNAL_ERROR
@@ -897,23 +896,29 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
   }
   bool wrote_data = false;
   int32_t available_window =
-      std::min({connection_send_window_, state.send_window,
+      std::min({connection_send_window_, it->second.send_window,
                 static_cast<int32_t>(MaxOutboundDataFramePayload())});
   while (connection_can_write == SendResult::SEND_OK && available_window > 0 &&
-         IsReadyToWriteData(state)) {
+         IsReadyToWriteData(it->second)) {
     wrote_data = true;
     DataFrameHeaderInfo info =
-        GetDataFrameInfo(stream_id, available_window, state);
+        GetDataFrameInfo(stream_id, available_window, it->second);
+    // `stream_map_` is an absl::flat_hash_map and may have been rehashed or
+    // modified by visitor callbacks inside GetDataFrameInfo().
+    it = stream_map_.find(stream_id);
+    if (it == stream_map_.end()) {
+      break;
+    }
     QUICHE_VLOG(3) << "WriteForStream | length: " << info.payload_length
                    << " end_data: " << info.end_data
                    << " end_stream: " << info.end_stream
-                   << " trailers: " << state.trailers.get();
+                   << " trailers: " << it->second.trailers.get();
     if (info.payload_length == 0 && !info.end_data &&
-        state.trailers == nullptr) {
+        it->second.trailers == nullptr) {
       // An unproductive call to SelectPayloadLength() results in this stream
       // entering the "deferred" state only if no trailers are available to
       // send.
-      state.data_deferred = true;
+      it->second.data_deferred = true;
       break;
     } else if (info.payload_length == DataFrameSource::kError) {
       // TODO(birenroy,diannahu): Consider queuing a RST_STREAM INTERNAL_ERROR
@@ -932,18 +937,24 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
       QUICHE_DCHECK(buffered_data_.Empty());
       data.Visit(&send_logger_);
       const bool success = SendDataFrame(stream_id, absl::string_view(header),
-                                         info.payload_length, state);
+                                         info.payload_length, it->second);
       if (!success) {
         connection_can_write = SendResult::SEND_BLOCKED;
         break;
       }
+      // Re-lookup in case visitor_.SendDataFrame() rehashed or closed the
+      // stream in `stream_map_`.
+      it = stream_map_.find(stream_id);
+      if (it == stream_map_.end()) {
+        break;
+      }
       connection_send_window_ -= info.payload_length;
-      state.send_window -= info.payload_length;
+      it->second.send_window -= info.payload_length;
       available_window =
-          std::min({connection_send_window_, state.send_window,
+          std::min({connection_send_window_, it->second.send_window,
                     static_cast<int32_t>(MaxOutboundDataFramePayload())});
       if (info.end_stream) {
-        state.half_closed_local = true;
+        it->second.half_closed_local = true;
         MaybeFinWithRstStream(it);
       }
       const bool ok =
@@ -954,17 +965,18 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
                             ConnectionError::kSendError);
         return SendResult::SEND_ERROR;
       }
-      if (!stream_map_.contains(stream_id)) {
+      it = stream_map_.find(stream_id);
+      if (it == stream_map_.end()) {
         // Note: the stream may have been closed if `fin` is true.
         break;
       }
     }
     if (info.end_data ||
-        (info.payload_length == 0 && state.trailers != nullptr)) {
+        (info.payload_length == 0 && it->second.trailers != nullptr)) {
       // If SelectPayloadLength() returned {0, false}, and there are trailers to
       // send, it's okay to send the trailers.
-      if (state.trailers != nullptr) {
-        auto block_ptr = std::move(state.trailers);
+      if (it->second.trailers != nullptr) {
+        auto block_ptr = std::move(it->second.trailers);
         if (info.end_stream) {
           QUICHE_LOG(ERROR) << "Sent fin; can't send trailers.";
 
@@ -975,23 +987,28 @@ OgHttp2Session::SendResult OgHttp2Session::WriteForStream(
           break;
         } else {
           SendTrailers(stream_id, std::move(*block_ptr));
+          it = stream_map_.find(stream_id);
+          if (it == stream_map_.end()) {
+            break;
+          }
         }
       }
-      AbandonData(state);
+      AbandonData(it->second);
     }
   }
   // If the stream still exists and has data to send, it should be marked as
   // ready in the write scheduler.
-  const bool stream_exists = stream_map_.contains(stream_id);
-  if (stream_exists && !state.data_deferred && state.send_window > 0 &&
-      HasMoreData(state)) {
+  it = stream_map_.find(stream_id);
+  if (it != stream_map_.end() && !it->second.data_deferred &&
+      it->second.send_window > 0 && HasMoreData(it->second)) {
     write_scheduler_.MarkStreamReady(stream_id, false);
   }
   if (wrote_data) {
     if (connection_send_window_ <= 0) {
       visitor_.OnLocalFlowControlExhausted(0);
+      it = stream_map_.find(stream_id);
     }
-    if (stream_exists && state.send_window <= 0) {
+    if (it != stream_map_.end() && it->second.send_window <= 0) {
       visitor_.OnLocalFlowControlExhausted(stream_id);
     }
   }
@@ -1237,6 +1254,12 @@ void OgHttp2Session::OnDataFrameHeader(spdy::SpdyStreamId stream_id,
   if (!result) {
     fatal_visitor_callback_failure_ = true;
     decoder_.StopProcessing();
+  }
+
+  // iter could have been invalidated by visitor_.OnBeginDataForStream().
+  iter = stream_map_.find(stream_id);
+  if (iter == stream_map_.end()) {
+    return;
   }
 
   if (!iter->second.can_receive_body && length > 0) {

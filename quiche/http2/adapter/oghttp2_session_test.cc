@@ -1,5 +1,6 @@
 #include "quiche/http2/adapter/oghttp2_session.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -2042,6 +2043,108 @@ TEST(OgHttp2SessionTest, ServerReceivesTrailersWithoutEndStream) {
 
   send_result = session.Send();
   EXPECT_EQ(0, send_result);
+}
+
+TEST(OgHttp2SessionTest, WriteForStreamReentrancyRehashSafe) {
+  testing::NiceMock<MockHttp2Visitor> visitor;
+  ON_CALL(visitor, OnReadyToSend(_))
+      .WillByDefault([](absl::string_view serialized) {
+        return static_cast<int64_t>(serialized.size());
+      });
+
+  OgHttp2Session::Options options;
+  options.perspective = Perspective::kClient;
+  OgHttp2Session session(visitor, options);
+
+  const int32_t stream_id =
+      session.SubmitRequest(ToHeaders({{":method", "POST"},
+                                       {":scheme", "https"},
+                                       {":authority", "example.com"},
+                                       {":path", "/upload"}}),
+                            /*end_stream=*/false, nullptr);
+  ASSERT_EQ(stream_id, 1);
+
+  bool rehashed = false;
+  ON_CALL(visitor, OnReadyToSendDataForStream(stream_id, _))
+      .WillByDefault([&](Http2StreamId, size_t max_length) {
+        if (!rehashed) {
+          rehashed = true;
+          for (int i = 0; i < 64; ++i) {
+            session.SubmitRequest(ToHeaders({{":method", "GET"},
+                                             {":scheme", "https"},
+                                             {":authority", "example.com"},
+                                             {":path", "/"}}),
+                                  /*end_stream=*/true, nullptr);
+          }
+        }
+        return Http2VisitorInterface::DataFrameHeaderInfo{
+            static_cast<int64_t>(std::min<size_t>(max_length, 10)),
+            /*end_data=*/true, /*end_stream=*/true};
+      });
+  ON_CALL(visitor, SendDataFrame(stream_id, _, _))
+      .WillByDefault(testing::Return(true));
+
+  EXPECT_EQ(0, session.Send());
+  EXPECT_TRUE(rehashed);
+}
+
+TEST(OgHttp2SessionTest, OnDataFrameHeaderReentrancyRehashSafe) {
+  testing::NiceMock<MockHttp2Visitor> visitor;
+  ON_CALL(visitor, OnReadyToSend(_))
+      .WillByDefault([](absl::string_view serialized) {
+        return static_cast<int64_t>(serialized.size());
+      });
+  ON_CALL(visitor, OnFrameHeader(_, _, _, _))
+      .WillByDefault(testing::Return(true));
+  ON_CALL(visitor, OnBeginHeadersForStream(_))
+      .WillByDefault(testing::Return(true));
+  ON_CALL(visitor, OnHeaderForStream(_, _, _))
+      .WillByDefault(
+          testing::Return(Http2VisitorInterface::OnHeaderResult::HEADER_OK));
+  ON_CALL(visitor, OnEndHeadersForStream(_))
+      .WillByDefault(testing::Return(true));
+  ON_CALL(visitor, OnDataForStream(_, _)).WillByDefault(testing::Return(true));
+  ON_CALL(visitor, OnEndStream(_)).WillByDefault(testing::Return(true));
+  ON_CALL(visitor, OnCloseStream(_, _)).WillByDefault(testing::Return(true));
+
+  OgHttp2Session::Options options;
+  options.perspective = Perspective::kClient;
+  OgHttp2Session session(visitor, options);
+
+  const int32_t stream_id =
+      session.SubmitRequest(ToHeaders({{":method", "GET"},
+                                       {":scheme", "https"},
+                                       {":authority", "example.com"},
+                                       {":path", "/"}}),
+                            /*end_stream=*/true, nullptr);
+  ASSERT_EQ(stream_id, 1);
+  EXPECT_EQ(0, session.Send());
+
+  bool rehashed = false;
+  ON_CALL(visitor, OnBeginDataForStream(stream_id, _))
+      .WillByDefault([&](Http2StreamId, size_t) {
+        if (!rehashed) {
+          rehashed = true;
+          for (int i = 0; i < 64; ++i) {
+            session.SubmitRequest(ToHeaders({{":method", "GET"},
+                                             {":scheme", "https"},
+                                             {":authority", "example.com"},
+                                             {":path", "/"}}),
+                                  /*end_stream=*/true, nullptr);
+          }
+        }
+        return true;
+      });
+
+  const std::string server_frames =
+      TestFrameSequence()
+          .ServerPreface()
+          .Headers(stream_id, {{":status", "200"}}, /*fin=*/false)
+          .Data(stream_id, "hello", /*fin=*/true)
+          .Serialize();
+
+  EXPECT_GT(session.ProcessBytes(server_frames), 0);
+  EXPECT_TRUE(rehashed);
 }
 
 }  // namespace test
