@@ -304,7 +304,7 @@ absl::Status DecodeContentTerminatedFieldSection(
         return field.status();
       }
       const absl::Status section_status =
-          field_handler(field->name, field->value);
+          field_handler(absl::AsciiStrToLower(field->name), field->value);
       if (!section_status.ok()) {
         return absl::InternalError(absl::StrCat("Failed to handle header: ",
                                                 section_status.message()));

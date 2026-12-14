@@ -576,6 +576,35 @@ TEST(IndeterminateLengthDecoder, FullRequestDecodingSuccess) {
       ExpectRequestMessageSectionHandler(handler.GetMessageData()));
 }
 
+TEST(IndeterminateLengthDecoder, UppercaseHeaderAndTrailerNamesLowercased) {
+  constexpr absl::string_view kUppercaseHeaders =
+      "0A557365722D4167656E74"  // User-Agent
+      "346375726C2F372E31362E33206C69626375726C2F372E31362E33204F70656E53534C2F"
+      "302E392E376C207A6C69622F312E322E33"  // curl/7.16.3 libcurl/7.16.3
+                                            // OpenSSL/0.9.7l zlib/1.2.3
+      "0F4163636570742D4C616E6775616765"    // Accept-Language
+      "06656E2C206D69";                     // en, mi
+  constexpr absl::string_view kUppercaseTrailers =
+      "08547261696C657231"  // Trailer1
+      "0676616C756531"      // value1
+      "08545241494C455232"  // TRAILER2
+      "0676616C756532";     // value2
+
+  std::string request_bytes;
+  ASSERT_TRUE(absl::HexStringToBytes(
+      absl::StrCat(
+          k2ByteFramingIndicator, kIndeterminateLengthEncodedRequestControlData,
+          kUppercaseHeaders, k8ByteContentTerminator,
+          kIndeterminateLengthEncodedRequestBodyChunks, k4ByteContentTerminator,
+          kUppercaseTrailers, kContentTerminator, kPadding),
+      &request_bytes));
+  RequestMessageSectionTestHandler handler;
+  BinaryHttpRequest::IndeterminateLengthDecoder decoder(&handler);
+  QUICHE_EXPECT_OK(decoder.Decode(request_bytes, /*end_stream=*/true));
+  QUICHE_EXPECT_OK(
+      ExpectRequestMessageSectionHandler(handler.GetMessageData()));
+}
+
 class MockFailingMessageSectionHandler
     : public BinaryHttpRequest::IndeterminateLengthDecoder::
           MessageSectionHandler {
@@ -1422,6 +1451,46 @@ TEST(ResponseIndeterminateLengthDecoder, FullResponseDecodingSuccess) {
   BinaryHttpResponse::IndeterminateLengthDecoder decoder(&handler);
   QUICHE_EXPECT_OK(decoder.Decode(response_bytes, /*end_stream=*/true));
 
+  QUICHE_EXPECT_OK(
+      ExpectResponseMessageSectionHandler(handler.GetMessageData()));
+}
+
+TEST(ResponseIndeterminateLengthDecoder,
+     UppercaseHeaderAndTrailerNamesLowercased) {
+  constexpr absl::string_view kUppercaseInfoResp1Headers =
+      "0752756E6E696E67"         // Running
+      "0A22736C65657020313522";  // "sleep 15"
+  constexpr absl::string_view kUppercaseFinalResponseHeaders =
+      "0444617465"  // Date
+      "1D4D6F6E2C203237204A756C20323030392031323A32383A353320474D54"
+      "06534552564552"                            // SERVER
+      "06417061636865"                            // Apache
+      "136C6F6E6765725F6865616465725F76616C7565"  // longer_header_value
+      "40403131313131313131313131313131313131313131313131313131313131313131"
+      "3131313131313131313131313131313131313131313131313131313131313131";
+  constexpr absl::string_view kUppercaseFinalResponseTrailers =
+      "08547261696C657231"                          // Trailer1
+      "0676616C756531"                              // value1
+      "08545241494C455232"                          // TRAILER2
+      "0676616C756532"                              // value2
+      "146C6F6E6765725F747261696C65725F76616C7565"  // longer_trailer_value
+      "40403131313131313131313131313131313131313131313131313131313131313131"
+      "3131313131313131313131313131313131313131313131313131313131313131";
+
+  std::string response_bytes;
+  ASSERT_TRUE(absl::HexStringToBytes(
+      absl::StrCat(
+          kIndeterminateLengthResponseFramingIndicator, kInfoResp1StatusCode,
+          kUppercaseInfoResp1Headers, kContentTerminator, kInfoResp2StatusCode,
+          kInfoResp2Headers, kContentTerminator, kFinalResponseStatusCode,
+          kUppercaseFinalResponseHeaders, kContentTerminator,
+          kFinalResponseBody, kContentTerminator,
+          kUppercaseFinalResponseTrailers, kContentTerminator, kPadding),
+      &response_bytes));
+
+  ResponseMessageSectionTestHandler handler;
+  BinaryHttpResponse::IndeterminateLengthDecoder decoder(&handler);
+  QUICHE_EXPECT_OK(decoder.Decode(response_bytes, /*end_stream=*/true));
   QUICHE_EXPECT_OK(
       ExpectResponseMessageSectionHandler(handler.GetMessageData()));
 }
