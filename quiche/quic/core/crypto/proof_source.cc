@@ -132,4 +132,11 @@ ProofSource::CertChainsResult ProofSource::GetCertChains(
                             };
 }
 
+ProofSource::CertChainsResult ProofSource::GetCertChainsForClientHello(
+    const QuicSocketAddress& server_address,
+    const QuicSocketAddress& client_address, const std::string& hostname,
+    const SSL_CLIENT_HELLO& /*client_hello*/) {
+  return GetCertChains(server_address, client_address, hostname);
+}
+
 }  // namespace quic

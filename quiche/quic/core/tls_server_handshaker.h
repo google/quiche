@@ -298,7 +298,7 @@ class QUICHE_EXPORT TlsServerHandshaker : public TlsHandshaker,
     // Close the handle. Cancel the pending signature operation, if any.
     void CloseHandle() override;
 
-    // Delegates to `proof_source_->GetCertChains()`.
+    // Delegates to `proof_source_->GetCertChainsForClientHello()`.
     //
     // Returns `QUIC_SUCCESS` or `QUIC_FAILURE`. Never returns `QUIC_PENDING`.
     QuicAsyncStatus SelectCertificate(

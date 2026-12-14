@@ -227,9 +227,20 @@ class QUICHE_EXPORT ProofSource {
   // The default implementation returns a vector of zero or one elements based
   // on the result of `GetCertChain()`. If `GetCertChain()` returns nullptr,
   // this method returns the empty vector.
+  //
+  // TODO: b/595175620 - Deprecate `GetCertChains()` in favor of
+  // `GetCertChainsForClientHello()`.
   virtual CertChainsResult GetCertChains(
       const QuicSocketAddress& server_address,
       const QuicSocketAddress& client_address, const std::string& hostname);
+
+  // Like `GetCertChains()`, but also passes the TLS ClientHello so
+  // implementations can filter certificates by client capabilities. The default
+  // implementation delegates to `GetCertChains()`.
+  virtual CertChainsResult GetCertChainsForClientHello(
+      const QuicSocketAddress& server_address,
+      const QuicSocketAddress& client_address, const std::string& hostname,
+      const SSL_CLIENT_HELLO& client_hello);
 
   // Computes a signature using the private key of the certificate for
   // |hostname|. The value in |in| is signed using the algorithm specified by

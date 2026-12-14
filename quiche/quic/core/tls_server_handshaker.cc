@@ -103,7 +103,7 @@ TlsServerHandshaker::DefaultProofSourceHandle::SelectCertificate(
     const QuicSocketAddress& client_address,
     const QuicConnectionId& /*original_connection_id*/,
     absl::string_view /*ssl_capabilities*/, const std::string& hostname,
-    const SSL_CLIENT_HELLO& /*client_hello*/, const std::string& /*alpn*/,
+    const SSL_CLIENT_HELLO& client_hello, const std::string& /*alpn*/,
     std::optional<std::string> /*alps*/,
     const std::vector<uint8_t>& /*quic_transport_params*/,
     const std::optional<std::vector<uint8_t>>& /*early_data_context*/,
@@ -116,7 +116,8 @@ TlsServerHandshaker::DefaultProofSourceHandle::SelectCertificate(
   }
 
   ProofSource::CertChainsResult cert_chains_result =
-      proof_source_->GetCertChains(server_address, client_address, hostname);
+      proof_source_->GetCertChainsForClientHello(server_address, client_address,
+                                                 hostname, client_hello);
 
   handshaker_->OnSelectCertificateDone(
       /*ok=*/true, /*is_sync=*/true,

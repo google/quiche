@@ -2269,6 +2269,93 @@ TEST_P(TlsServerHandshakerTest, ComputeSignatureStatusAndDetails) {
   }
 }
 
+// ProofSource wrapper that records `GetCertChainsForClientHello()` calls and
+// whether the ClientHello includes the `supported_groups` extension, while
+// delegating to an underlying `ProofSource`.
+class ClientHelloRecordingProofSource : public ProofSource {
+ public:
+  explicit ClientHelloRecordingProofSource(
+      std::unique_ptr<ProofSource> delegate)
+      : delegate_(std::move(delegate)) {}
+
+  void GetProof(const QuicSocketAddress& server_address,
+                const QuicSocketAddress& client_address,
+                const std::string& hostname, const std::string& server_config,
+                QuicTransportVersion transport_version,
+                absl::string_view chlo_hash,
+                std::unique_ptr<Callback> callback) override {
+    delegate_->GetProof(server_address, client_address, hostname, server_config,
+                        transport_version, chlo_hash, std::move(callback));
+  }
+
+  quiche::QuicheReferenceCountedPointer<Chain> GetCertChain(
+      const QuicSocketAddress& server_address,
+      const QuicSocketAddress& client_address, const std::string& hostname,
+      bool* cert_matched_sni) override {
+    return delegate_->GetCertChain(server_address, client_address, hostname,
+                                   cert_matched_sni);
+  }
+
+  CertChainsResult GetCertChainsForClientHello(
+      const QuicSocketAddress& server_address,
+      const QuicSocketAddress& client_address, const std::string& hostname,
+      const SSL_CLIENT_HELLO& client_hello) override {
+    called_with_client_hello_ = true;
+    const uint8_t* extension_data = nullptr;
+    size_t extension_len = 0;
+    saw_supported_groups_extension_ =
+        SSL_early_callback_ctx_extension_get(
+            &client_hello, TLSEXT_TYPE_supported_groups, &extension_data,
+            &extension_len) == 1 &&
+        extension_len > 0;
+    return delegate_->GetCertChains(server_address, client_address, hostname);
+  }
+
+  void ComputeTlsSignature(
+      const QuicSocketAddress& server_address,
+      const QuicSocketAddress& client_address, const std::string& hostname,
+      uint16_t signature_algorithm, absl::string_view in,
+      std::unique_ptr<SignatureCallback> callback) override {
+    delegate_->ComputeTlsSignature(server_address, client_address, hostname,
+                                   signature_algorithm, in,
+                                   std::move(callback));
+  }
+
+  QuicSignatureAlgorithmVector SupportedTlsSignatureAlgorithms()
+      const override {
+    return delegate_->SupportedTlsSignatureAlgorithms();
+  }
+
+  TicketCrypter* GetTicketCrypter() override {
+    return delegate_->GetTicketCrypter();
+  }
+
+  bool called_with_client_hello() const { return called_with_client_hello_; }
+  bool saw_supported_groups_extension() const {
+    return saw_supported_groups_extension_;
+  }
+
+ private:
+  std::unique_ptr<ProofSource> delegate_;
+  bool called_with_client_hello_ = false;
+  bool saw_supported_groups_extension_ = false;
+};
+
+TEST_P(TlsServerHandshakerTest, SelectCertificateForwardsClientHello) {
+  auto proof_source = std::make_unique<ClientHelloRecordingProofSource>(
+      InitializeProofSource());
+  auto* recording_proof_source = proof_source.get();
+  InitializeServerConfigWithProofSourceAndVerifier(std::move(proof_source),
+                                                   /*proof_verifier=*/nullptr);
+  InitializeServer();
+  InitializeFakeClient();
+
+  CompleteCryptoHandshake();
+  ExpectHandshakeSuccessful();
+  EXPECT_TRUE(recording_proof_source->called_with_client_hello());
+  EXPECT_TRUE(recording_proof_source->saw_supported_groups_extension());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic
