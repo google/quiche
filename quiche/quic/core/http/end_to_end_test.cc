@@ -7857,8 +7857,7 @@ class BadShloPacketWriter2 : public QuicPacketWriterWrapper {
     const uint8_t type_byte = buffer[0];
 
     if (type_byte & FLAGS_LONG_HEADER) {
-      if (((type_byte & 0x30 >> 4) == (version_.UsesV2PacketTypes() ? 2 : 1)) ||
-          ((type_byte & 0x7F) == 0x7C)) {
+      if (((type_byte & 0x30) >> 4) == (version_.UsesV2PacketTypes() ? 2 : 1)) {
         QUIC_DVLOG(1) << "Dropping ZERO_RTT_PACKET packet";
         return WriteResult(WRITE_STATUS_OK, buf_len);
       }
