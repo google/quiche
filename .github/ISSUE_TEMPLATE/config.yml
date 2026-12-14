@@ -1,0 +1,9 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Crash or security bug"
+    url: https://g.co/vulnz
+    about: |
+      Please report any crash bug (including assertions in debug builds), memory
+      safety issue, or potential security vulnerability privately via
+      https://g.co/vulnz and, in parallel, email quiche-security@google.com. Do
+      not open a public issue or pull request.

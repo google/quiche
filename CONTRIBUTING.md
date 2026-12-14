@@ -3,6 +3,20 @@
 We'd love to accept your patches and contributions to this project. There are
 just a few small guidelines you need to follow.
 
+## Security and Crash Bugs
+
+**If you have found *any* crash (including assertions in debug builds), memory
+safety bug (such as use-after-free or buffer overflow), denial-of-service bug,
+or other potential security vulnerability, *do not* open a public pull request
+or issue.**
+
+Instead, please report it privately via [https://g.co/vulnz](https://g.co/vulnz)
+and, in parallel, email
+[quiche-security@google.com](mailto:quiche-security@google.com) (see
+[SECURITY.md](SECURITY.md)). Publicly posting crash reproducers or fixes for
+security bugs exposes users and downstream embedders before a fix can be
+deployed.
+
 ## Contributor License Agreement
 
 Contributions to this project must be accompanied by a Contributor License

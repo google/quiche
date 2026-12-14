@@ -25,6 +25,9 @@ Envoy to get started:
 To contribute to QUICHE, follow instructions at
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+To report a security issue or crash bug, follow [SECURITY.md](SECURITY.md) —
+**do not** open a public issue or pull request.
+
 QUICHE is only supported on little-endian platforms.
 
 ## Build and run standalone QUICHE
