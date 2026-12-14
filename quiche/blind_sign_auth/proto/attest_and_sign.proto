@@ -22,7 +22,7 @@ option java_multiple_files = true;
 option java_package = "com.google.privacy.ppn.proto";
 
 // Client is requesting to auth using the provided auth token.
-// Next ID: 8
+// Next ID: 9
 message AttestAndSignRequest {
 
   // A string uniquely identifying the strategy this client should be
@@ -56,6 +56,8 @@ message AttestAndSignRequest {
   // 2. The device hardware/StrongBox supports ID attestation.
   // 3. The client is able to retrieve the client manufacturer name.
   bool enable_id_attestation = 7;
+
+  reserved 8;
 }
 
 message AttestAndSignResponse {
