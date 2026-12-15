@@ -6,6 +6,8 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -272,7 +274,95 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
     bool sent_head_method = false;
     bool can_receive_body = true;
   };
-  using StreamStateMap = absl::flat_hash_map<Http2StreamId, StreamState>;
+  // Thin wrapper around stream_map_ storage so child CLs can flag-guard
+  // switching the underlying container without touching call sites.
+  class QUICHE_NO_EXPORT StreamStateMap {
+   public:
+    using FlatMap = absl::flat_hash_map<Http2StreamId, StreamState>;
+
+    template <bool IsConst>
+    class Iterator {
+     public:
+      using FlatIt = std::conditional_t<IsConst, FlatMap::const_iterator,
+                                        FlatMap::iterator>;
+      using StateRef =
+          std::conditional_t<IsConst, const StreamState&, StreamState&>;
+
+      struct Ref {
+        Http2StreamId first;
+        StateRef second;
+      };
+      struct ArrowProxy {
+        Ref ref;
+        Ref* operator->() { return &ref; }
+      };
+
+      Iterator() = default;
+      explicit Iterator(FlatIt it) : it_(it) {}
+
+      Ref operator*() const {
+        return std::visit(
+            [](auto& it) -> Ref { return {it->first, it->second}; }, it_);
+      }
+      ArrowProxy operator->() const { return ArrowProxy{operator*()}; }
+      Iterator& operator++() {
+        std::visit([](auto& it) { ++it; }, it_);
+        return *this;
+      }
+      bool operator==(const Iterator& other) const { return it_ == other.it_; }
+      bool operator!=(const Iterator& other) const { return it_ != other.it_; }
+
+     private:
+      std::variant<FlatIt> it_;
+    };
+
+    using iterator = Iterator<false>;
+    using const_iterator = Iterator<true>;
+
+    iterator begin() {
+      return std::visit([](auto& m) { return iterator(m.begin()); }, map_);
+    }
+    iterator end() {
+      return std::visit([](auto& m) { return iterator(m.end()); }, map_);
+    }
+    const_iterator begin() const {
+      return std::visit([](const auto& m) { return const_iterator(m.begin()); },
+                        map_);
+    }
+    const_iterator end() const {
+      return std::visit([](const auto& m) { return const_iterator(m.end()); },
+                        map_);
+    }
+    iterator find(Http2StreamId id) {
+      return std::visit([id](auto& m) { return iterator(m.find(id)); }, map_);
+    }
+    const_iterator find(Http2StreamId id) const {
+      return std::visit(
+          [id](const auto& m) { return const_iterator(m.find(id)); }, map_);
+    }
+    bool contains(Http2StreamId id) const {
+      return std::visit([id](const auto& m) { return m.contains(id); }, map_);
+    }
+    size_t size() const {
+      return std::visit([](const auto& m) { return m.size(); }, map_);
+    }
+    size_t erase(Http2StreamId id) {
+      return std::visit([id](auto& m) { return m.erase(id); }, map_);
+    }
+    template <typename... Args>
+    std::pair<iterator, bool> try_emplace(Http2StreamId id, Args&&... args) {
+      return std::visit(
+          [&](auto& m) -> std::pair<iterator, bool> {
+            auto [it, inserted] =
+                m.try_emplace(id, std::forward<Args>(args)...);
+            return {iterator(it), inserted};
+          },
+          map_);
+    }
+
+   private:
+    std::variant<FlatMap> map_;
+  };
 
   struct QUICHE_EXPORT PendingStreamState {
     quiche::HttpHeaderBlock headers;

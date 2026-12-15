@@ -1550,7 +1550,7 @@ void OgHttp2Session::OnGoAway(spdy::SpdyStreamId last_accepted_stream_id,
     return;
   }
   std::vector<Http2StreamId> streams_to_close;
-  for (const auto& [stream_id, stream_state] : stream_map_) {
+  for (auto [stream_id, stream_state] : stream_map_) {
     if (static_cast<spdy::SpdyStreamId>(stream_id) > last_accepted_stream_id) {
       streams_to_close.push_back(stream_id);
     }
@@ -2207,7 +2207,7 @@ void OgHttp2Session::UpdateStreamSendWindowSizes(uint32_t new_value) {
   const int32_t delta =
       static_cast<int32_t>(new_value) - initial_stream_send_window_;
   initial_stream_send_window_ = new_value;
-  for (auto& [stream_id, stream_state] : stream_map_) {
+  for (auto [stream_id, stream_state] : stream_map_) {
     const int64_t current_window_size = stream_state.send_window;
     const int64_t new_window_size = current_window_size + delta;
     if (new_window_size > spdy::kSpdyMaximumWindowSize) {
@@ -2223,7 +2223,7 @@ void OgHttp2Session::UpdateStreamSendWindowSizes(uint32_t new_value) {
 }
 
 void OgHttp2Session::UpdateStreamReceiveWindowSizes(uint32_t new_value) {
-  for (auto& [stream_id, stream_state] : stream_map_) {
+  for (auto [stream_id, stream_state] : stream_map_) {
     stream_state.window_manager.OnWindowSizeLimitChange(new_value);
   }
 }
