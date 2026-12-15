@@ -12,8 +12,6 @@
 
 #include "absl/strings/string_view.h"
 #include "quiche/http2/hpack/huffman/huffman_spec_tables.h"
-#include "quiche/common/platform/api/quiche_flag_utils.h"
-#include "quiche/common/platform/api/quiche_flags.h"
 #include "quiche/common/platform/api/quiche_logging.h"
 #include "quiche/common/quiche_endian.h"
 
@@ -45,9 +43,7 @@ void HuffmanEncode(absl::string_view input, size_t encoded_size,
                    std::string* output) {
   // Uses the 64-bit accumulator path for inputs >= 25 bytes. For smaller
   // inputs, the overhead outweighs the benefits, causing a regression.
-  if (input.size() >= 25 &&
-      GetQuicheReloadableFlag(hpack_huffman_encoder_64bit_accumulator)) {
-    QUICHE_RELOADABLE_FLAG_COUNT(hpack_huffman_encoder_64bit_accumulator);
+  if (input.size() >= 25) {
     const size_t original_size = output->size();
     // The destination must be large enough to contain the original `output` as
     // well as the new encoded data.
