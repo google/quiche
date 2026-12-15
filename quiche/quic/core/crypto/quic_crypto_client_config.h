@@ -5,6 +5,7 @@
 #ifndef QUICHE_QUIC_CORE_CRYPTO_QUIC_CRYPTO_CLIENT_CONFIG_H_
 #define QUICHE_QUIC_CORE_CRYPTO_QUIC_CRYPTO_CLIENT_CONFIG_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -64,6 +65,15 @@ struct QUICHE_EXPORT QuicResumptionState {
 // QuicResumptionState structs.
 class QUICHE_EXPORT SessionCache {
  public:
+  // Snapshot of cache occupancy and estimated memory usage at a given time.
+  struct QUICHE_EXPORT Stats {
+    // Number of entries with a non-null, non-expired session ticket.
+    size_t valid_entry_count = 0;
+    // Estimated heap memory in bytes occupied by all entries currently in the
+    // cache (including expired or depleted entries not yet removed).
+    size_t estimated_memory_bytes = 0;
+  };
+
   virtual ~SessionCache() {}
 
   // Inserts |session|, |params|, and |application_states| into the cache, keyed
@@ -108,6 +118,9 @@ class QUICHE_EXPORT SessionCache {
   // Update the maximum size of the cache. If the new capacity is smaller than
   // current size, evicts the oldest entries.
   virtual void UpdateMaxSize(size_t max_entries) = 0;
+
+  // Returns occupancy and estimated memory statistics for the cache at |now|.
+  virtual Stats GetStats(QuicWallTime /*now*/) const { return {}; }
 };
 
 // QuicCryptoClientConfig contains crypto-related configuration settings for a

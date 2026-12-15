@@ -51,6 +51,8 @@ class QUICHE_EXPORT QuicClientSessionCache : public SessionCache {
 
   void UpdateMaxSize(size_t max_entries) override;
 
+  Stats GetStats(QuicWallTime now) const override;
+
  private:
   friend class test::QuicClientSessionCachePeer;
 
@@ -66,7 +68,7 @@ class QUICHE_EXPORT QuicClientSessionCache : public SessionCache {
     // Retrieves the latest session from the entry, meanwhile removing it.
     bssl::UniquePtr<SSL_SESSION> PopSession();
 
-    SSL_SESSION* PeekSession();
+    const SSL_SESSION* PeekSession() const;
 
     bssl::UniquePtr<SSL_SESSION> sessions[2];
     std::unique_ptr<TransportParameters> params;

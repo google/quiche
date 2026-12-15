@@ -4,11 +4,20 @@
 
 #include "quiche/quic/core/crypto/quic_client_session_cache.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "openssl/bytestring.h"
+#include "openssl/pool.h"
+#include "openssl/ssl.h"
+#include "quiche/quic/core/crypto/transport_parameters.h"
+#include "quiche/quic/core/quic_tag.h"
+#include "quiche/quic/core/quic_types.h"
+#include "quiche/quic/core/quic_versions.h"
 #include "quiche/quic/platform/api/quic_test.h"
 #include "quiche/quic/test_tools/mock_clock.h"
 #include "quiche/common/quiche_text_utils.h"
@@ -151,21 +160,93 @@ class QuicClientSessionCacheTest : public QuicTest {
   }
 
  protected:
-  bssl::UniquePtr<SSL_SESSION> NewSSLSession() {
+  bssl::UniquePtr<SSL_SESSION> NewSSLSession(SSL_CTX* ctx = nullptr) {
     std::string cached_session;
     EXPECT_TRUE(absl::HexStringToBytes(kCachedSession, &cached_session));
     SSL_SESSION* session = SSL_SESSION_from_bytes(
         reinterpret_cast<const uint8_t*>(cached_session.data()),
-        cached_session.size(), ssl_ctx_.get());
+        cached_session.size(), ctx != nullptr ? ctx : ssl_ctx_.get());
     QUICHE_DCHECK(session);
     return bssl::UniquePtr<SSL_SESSION>(session);
   }
 
   bssl::UniquePtr<SSL_SESSION> MakeTestSession(
-      QuicTime::Delta timeout = kTimeout) {
-    bssl::UniquePtr<SSL_SESSION> session = NewSSLSession();
+      QuicTime::Delta timeout = kTimeout, SSL_CTX* ctx = nullptr) {
+    bssl::UniquePtr<SSL_SESSION> session = NewSSLSession(ctx);
     SSL_SESSION_set_time(session.get(), clock_.WallNow().ToUNIXSeconds());
     SSL_SESSION_set_timeout(session.get(), timeout.ToSeconds());
+    return session;
+  }
+
+  static bssl::UniquePtr<SSL_CTX> MakePooledSslCtx(CRYPTO_BUFFER_POOL* pool) {
+    bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+    QUICHE_CHECK(ctx != nullptr);
+    SSL_CTX_set1_buffer_pool(ctx.get(), pool);
+    return ctx;
+  }
+
+  // Helper to construct a valid DER-encoded TLS 1.3 client SSL_SESSION
+  // containing explicit ticket, SCT ([15]), and OCSP ([16]) payloads, with
+  // early data enabled so SSL_SESSION_copy_without_early_data() allocates a
+  // distinct SSL_SESSION sharing refcounted buffers.
+  bssl::UniquePtr<SSL_SESSION> MakeSessionWithOcspAndSct(
+      SSL_CTX* ctx, size_t ticket_len, size_t sct_len, size_t ocsp_len,
+      QuicTime::Delta timeout = kTimeout) {
+    constexpr CBS_ASN1_TAG kTimeTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 1;
+    constexpr CBS_ASN1_TAG kTimeoutTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 2;
+    constexpr CBS_ASN1_TAG kTicketTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 10;
+    constexpr CBS_ASN1_TAG kSctTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 15;
+    constexpr CBS_ASN1_TAG kOcspTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 16;
+    constexpr CBS_ASN1_TAG kIsServerTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 22;
+    constexpr CBS_ASN1_TAG kTicketMaxEarlyDataTag =
+        CBS_ASN1_CONSTRUCTED | CBS_ASN1_CONTEXT_SPECIFIC | 24;
+
+    bssl::ScopedCBB cbb;
+    QUICHE_CHECK(CBB_init(cbb.get(), 512));
+    CBB seq, child;
+    const uint8_t cipher[2] = {0x13, 0x01};  // TLS_AES_128_GCM_SHA256
+    const std::vector<uint8_t> secret(32, 0x42);
+    const std::vector<uint8_t> ticket(ticket_len, 0x11);
+    const std::vector<uint8_t> sct(sct_len, 0x22);
+    const std::vector<uint8_t> ocsp(ocsp_len, 0x33);
+
+    bool ok = CBB_add_asn1(cbb.get(), &seq, CBS_ASN1_SEQUENCE) &&
+              CBB_add_asn1_uint64(&seq, 1) &&
+              CBB_add_asn1_uint64(&seq, TLS1_3_VERSION) &&
+              CBB_add_asn1_octet_string(&seq, cipher, sizeof(cipher)) &&
+              CBB_add_asn1_octet_string(&seq, nullptr, 0) &&
+              CBB_add_asn1_octet_string(&seq, secret.data(), secret.size()) &&
+              CBB_add_asn1(&seq, &child, kTimeTag) &&
+              CBB_add_asn1_uint64(&child, clock_.WallNow().ToUNIXSeconds()) &&
+              CBB_add_asn1(&seq, &child, kTimeoutTag) &&
+              CBB_add_asn1_uint64(&child, timeout.ToSeconds()) &&
+              CBB_add_asn1(&seq, &child, kTicketTag) &&
+              CBB_add_asn1_octet_string(&child, ticket.data(), ticket.size());
+    if (ok && sct_len > 0) {
+      ok = CBB_add_asn1(&seq, &child, kSctTag) &&
+           CBB_add_asn1_octet_string(&child, sct.data(), sct.size());
+    }
+    if (ok && ocsp_len > 0) {
+      ok = CBB_add_asn1(&seq, &child, kOcspTag) &&
+           CBB_add_asn1_octet_string(&child, ocsp.data(), ocsp.size());
+    }
+    if (ok) {
+      ok = CBB_add_asn1(&seq, &child, kIsServerTag) &&
+           CBB_add_asn1_bool(&child, 0) &&
+           CBB_add_asn1(&seq, &child, kTicketMaxEarlyDataTag) &&
+           CBB_add_asn1_uint64(&child, 0xffffffff);
+    }
+    QUICHE_CHECK(ok && CBB_flush(cbb.get()));
+
+    bssl::UniquePtr<SSL_SESSION> session(
+        SSL_SESSION_from_bytes(CBB_data(cbb.get()), CBB_len(cbb.get()), ctx));
+    QUICHE_CHECK(session != nullptr);
     return session;
   }
 
@@ -427,6 +508,491 @@ TEST_F(QuicClientSessionCacheTest, RemoveExpiredEntriesAndClear) {
 
   cache.Clear();
   EXPECT_EQ(0u, cache.GetSize());
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsEmptyCache) {
+  QuicClientSessionCache cache;
+
+  // Baseline: an empty cache should report zero occupancy and zero bytes.
+  SessionCache::Stats stats = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, stats.valid_entry_count);
+  EXPECT_EQ(0u, stats.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsIdenticalEntriesScaleLinearly) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+
+  // Capture single-entry baseline using equal-length keys so both entries
+  // carry identical memory footprints.
+  cache.Insert(QuicServerId("a.com", 443), MakeTestSession(), *params, nullptr);
+  SessionCache::Stats one_entry = cache.GetStats(clock_.WallNow());
+  ASSERT_EQ(1u, one_entry.valid_entry_count);
+  ASSERT_GT(one_entry.estimated_memory_bytes, 0u);
+
+  // A second distinct origin with an unpooled session should double both
+  // valid occupancy and estimated memory.
+  cache.Insert(QuicServerId("b.com", 443), MakeTestSession(), *params, nullptr);
+  SessionCache::Stats two_entries = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(2u, two_entries.valid_entry_count);
+  EXPECT_EQ(one_entry.estimated_memory_bytes * 2,
+            two_entries.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsDepletedZombieEntry) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Establish a populated entry to contrast against its depleted state.
+  cache.Insert(id, MakeTestSession(), *params, nullptr);
+  SessionCache::Stats initial = cache.GetStats(clock_.WallNow());
+  ASSERT_EQ(1u, initial.valid_entry_count);
+  ASSERT_GT(initial.estimated_memory_bytes, 0u);
+
+  // Consuming the sole ticket leaves an empty zombie Entry in the LRU map:
+  // it is no longer resumable, yet still occupies non-zero Entry/params memory.
+  EXPECT_NE(nullptr, cache.Lookup(id, clock_.WallNow(), ssl_ctx_.get()));
+  EXPECT_EQ(1u, cache.GetSize());
+  SessionCache::Stats depleted = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, depleted.valid_entry_count);
+  EXPECT_GT(depleted.estimated_memory_bytes, 0u);
+  EXPECT_LT(depleted.estimated_memory_bytes, initial.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsExpiredEntryRetainsMemory) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Record memory while the ticket is valid.
+  cache.Insert(id, MakeTestSession(kTimeout), *params, nullptr);
+  SessionCache::Stats initial = cache.GetStats(clock_.WallNow());
+  ASSERT_EQ(1u, initial.valid_entry_count);
+  ASSERT_GT(initial.estimated_memory_bytes, 0u);
+
+  // Expiry invalidates resumption without evicting the entry, so valid count
+  // drops to 0 while resident memory remains unchanged.
+  clock_.AdvanceTime(2 * kTimeout);
+  EXPECT_EQ(1u, cache.GetSize());
+  SessionCache::Stats expired = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, expired.valid_entry_count);
+  EXPECT_EQ(initial.estimated_memory_bytes, expired.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsRemoveExpiredEntriesReclaimsMemory) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+  QuicServerId expired_id("a.com", 443);
+  QuicServerId zombie_id("b.com", 443);
+
+  // Populate one entry that will expire and one that will become a depleted
+  // zombie so pruning is exercised on both non-resumable states.
+  cache.Insert(expired_id, MakeTestSession(kTimeout), *params, nullptr);
+  cache.Insert(zombie_id, MakeTestSession(3 * kTimeout), *params, nullptr);
+  EXPECT_NE(nullptr, cache.Lookup(zombie_id, clock_.WallNow(), ssl_ctx_.get()));
+  clock_.AdvanceTime(2 * kTimeout);
+
+  // Confirm both non-resumable entries still hold non-zero memory before prune.
+  SessionCache::Stats before_prune = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, before_prune.valid_entry_count);
+  ASSERT_GT(before_prune.estimated_memory_bytes, 0u);
+
+  // Pruning must evict both entries and reclaim all tracked memory.
+  cache.RemoveExpiredEntries(clock_.WallNow());
+  SessionCache::Stats after_prune = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, after_prune.valid_entry_count);
+  EXPECT_EQ(0u, after_prune.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsDeduplicatesSharedPeerCertificateBuffers) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Derive a second distinct SSL_SESSION that shares refcounted peer cert
+  // buffers with session1, modeling multi-ticket issuance on one handshake.
+  auto session1 = MakeTestSession();
+  bssl::UniquePtr<SSL_SESSION> shared_session2(
+      SSL_SESSION_copy_without_early_data(session1.get()));
+  ASSERT_NE(shared_session2, nullptr);
+  ASSERT_NE(shared_session2.get(), session1.get());
+
+  // Adding the second ticket still increases memory (shell + ticket bytes).
+  QuicClientSessionCache shared_cache;
+  shared_cache.Insert(id, std::move(session1), *params, nullptr);
+  SessionCache::Stats one_session = shared_cache.GetStats(clock_.WallNow());
+  shared_cache.Insert(id, std::move(shared_session2), *params, nullptr);
+  SessionCache::Stats shared = shared_cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, shared.valid_entry_count);
+  EXPECT_GT(shared.estimated_memory_bytes, one_session.estimated_memory_bytes);
+
+  // Independently parsed sessions own duplicate cert buffers, so deduplicated
+  // accounting must stay strictly smaller than distinct-buffer accounting.
+  QuicClientSessionCache distinct_cache;
+  distinct_cache.Insert(id, MakeTestSession(), *params, nullptr);
+  distinct_cache.Insert(id, MakeTestSession(), *params, nullptr);
+  SessionCache::Stats distinct = distinct_cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, distinct.valid_entry_count);
+  EXPECT_LT(shared.estimated_memory_bytes, distinct.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsDeduplicatesPooledBuffersAcrossEntries) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id1("a.com", 443);
+  QuicServerId id2("b.com", 443);
+
+  // Back the SSL_CTX with a buffer pool (as Chrome does) so distinct origins
+  // sharing a certificate chain reuse the same CRYPTO_BUFFER allocations.
+  bssl::UniquePtr<CRYPTO_BUFFER_POOL> pool(CRYPTO_BUFFER_POOL_new());
+  ASSERT_NE(pool, nullptr);
+  bssl::UniquePtr<SSL_CTX> pooled_ctx = MakePooledSslCtx(pool.get());
+
+  QuicClientSessionCache pooled_cache;
+  pooled_cache.Insert(id1, MakeTestSession(kTimeout, pooled_ctx.get()), *params,
+                      nullptr);
+  pooled_cache.Insert(id2, MakeTestSession(kTimeout, pooled_ctx.get()), *params,
+                      nullptr);
+  SessionCache::Stats pooled = pooled_cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(2u, pooled.valid_entry_count);
+
+  // Without pooling each origin allocates its own cert buffers, so cache-wide
+  // deduplication must report strictly less memory for the pooled cache.
+  QuicClientSessionCache unpooled_cache;
+  unpooled_cache.Insert(id1, MakeTestSession(), *params, nullptr);
+  unpooled_cache.Insert(id2, MakeTestSession(), *params, nullptr);
+  SessionCache::Stats unpooled = unpooled_cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(2u, unpooled.valid_entry_count);
+  EXPECT_LT(pooled.estimated_memory_bytes, unpooled.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsAccountsForOcspAndSct) {
+  constexpr size_t kTicketLen = 64;
+  constexpr size_t kSctLen = 96;
+  constexpr size_t kOcspLen = 160;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Baseline session has the same ticket length but no stapled OCSP or SCT.
+  QuicClientSessionCache baseline_cache;
+  baseline_cache.Insert(
+      id, MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, 0, 0), *params,
+      nullptr);
+  SessionCache::Stats baseline = baseline_cache.GetStats(clock_.WallNow());
+
+  // Stapled OCSP and SCT payloads must contribute at least their byte lengths.
+  QuicClientSessionCache ocsp_sct_cache;
+  ocsp_sct_cache.Insert(
+      id,
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen),
+      *params, nullptr);
+  SessionCache::Stats with_ocsp_sct = ocsp_sct_cache.GetStats(clock_.WallNow());
+  EXPECT_GE(with_ocsp_sct.estimated_memory_bytes,
+            baseline.estimated_memory_bytes + kOcspLen + kSctLen);
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsDeduplicatesSharedOcspAndSctWithinEntry) {
+  constexpr size_t kTicketLen = 64;
+  constexpr size_t kSctLen = 96;
+  constexpr size_t kOcspLen = 160;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Build two distinct SSL_SESSION shells sharing the same OCSP/SCT buffers.
+  auto session =
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen);
+  bssl::UniquePtr<SSL_SESSION> shared_copy(
+      SSL_SESSION_copy_without_early_data(session.get()));
+  ASSERT_NE(shared_copy, nullptr);
+  ASSERT_NE(shared_copy.get(), session.get());
+
+  // Second ticket still adds its own shell + ticket bytes.
+  QuicClientSessionCache shared_cache;
+  shared_cache.Insert(id, std::move(session), *params, nullptr);
+  SessionCache::Stats one_session = shared_cache.GetStats(clock_.WallNow());
+  shared_cache.Insert(id, std::move(shared_copy), *params, nullptr);
+  SessionCache::Stats shared_two = shared_cache.GetStats(clock_.WallNow());
+  EXPECT_GT(shared_two.estimated_memory_bytes,
+            one_session.estimated_memory_bytes);
+
+  // Compared to two sessions with independent buffers, deduplication must avoid
+  // double-counting at least the OCSP and SCT payload sizes.
+  QuicClientSessionCache distinct_cache;
+  distinct_cache.Insert(
+      id,
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen),
+      *params, nullptr);
+  distinct_cache.Insert(
+      id,
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen),
+      *params, nullptr);
+  EXPECT_GE(distinct_cache.GetStats(clock_.WallNow()).estimated_memory_bytes,
+            shared_two.estimated_memory_bytes + kOcspLen + kSctLen);
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsDeduplicatesPooledOcspAndSctAcrossEntries) {
+  constexpr size_t kTicketLen = 64;
+  constexpr size_t kSctLen = 96;
+  constexpr size_t kOcspLen = 160;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id1("a.com", 443);
+  QuicServerId id2("b.com", 443);
+
+  // Pool OCSP and SCT buffers across two distinct origins.
+  bssl::UniquePtr<CRYPTO_BUFFER_POOL> pool(CRYPTO_BUFFER_POOL_new());
+  ASSERT_NE(pool, nullptr);
+  bssl::UniquePtr<SSL_CTX> pooled_ctx = MakePooledSslCtx(pool.get());
+
+  QuicClientSessionCache pooled_cache;
+  pooled_cache.Insert(id1,
+                      MakeSessionWithOcspAndSct(pooled_ctx.get(), kTicketLen,
+                                                kSctLen, kOcspLen),
+                      *params, nullptr);
+  pooled_cache.Insert(id2,
+                      MakeSessionWithOcspAndSct(pooled_ctx.get(), kTicketLen,
+                                                kSctLen, kOcspLen),
+                      *params, nullptr);
+
+  // Unpooled origins allocate separate OCSP/SCT buffers and must therefore
+  // exceed the pooled estimate by at least the stapled payload sizes.
+  QuicClientSessionCache unpooled_cache;
+  unpooled_cache.Insert(
+      id1,
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen),
+      *params, nullptr);
+  unpooled_cache.Insert(
+      id2,
+      MakeSessionWithOcspAndSct(ssl_ctx_.get(), kTicketLen, kSctLen, kOcspLen),
+      *params, nullptr);
+  EXPECT_GE(unpooled_cache.GetStats(clock_.WallNow()).estimated_memory_bytes,
+            pooled_cache.GetStats(clock_.WallNow()).estimated_memory_bytes +
+                kOcspLen + kSctLen);
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsAccountsForOptionalTransportParametersFields) {
+  QuicServerId id("a.com", 443);
+
+  // Baseline with minimal TransportParameters (explicitly initializing
+  // perspective to avoid copying an indeterminate enum value).
+  TransportParameters minimal_params;
+  minimal_params.perspective = Perspective::IS_CLIENT;
+  auto memory_for = [&](const TransportParameters& params) {
+    QuicClientSessionCache cache;
+    cache.Insert(id, MakeTestSession(), params, nullptr);
+    return cache.GetStats(clock_.WallNow()).estimated_memory_bytes;
+  };
+  const size_t minimal_bytes = memory_for(minimal_params);
+
+  // Verify each optional/dynamic field independently against the minimal
+  // baseline so omitting any single field fails the test without relying on
+  // struct-layout assumptions.
+  auto memory_with = [&](auto mutate) {
+    TransportParameters params = minimal_params;
+    mutate(params);
+    return memory_for(params);
+  };
+
+  const std::vector<uint8_t> reset_token = CreateFakeStatelessResetToken();
+  EXPECT_GE(memory_with([&](TransportParameters& p) {
+              p.stateless_reset_token = reset_token;
+            }),
+            minimal_bytes + reset_token.size());
+  EXPECT_GE(
+      memory_with([](TransportParameters& p) {
+        p.version_information = CreateFakeVersionInformation();
+        p.version_information->other_versions.push_back(kFakeVersionLabel);
+      }),
+      minimal_bytes + 2 * sizeof(QuicVersionLabel));
+  EXPECT_GE(memory_with([](TransportParameters& p) {
+              p.google_handshake_message = std::string(40, 'h');
+            }),
+            minimal_bytes + 40);
+  EXPECT_GE(memory_with([](TransportParameters& p) {
+              p.debugging_sni = std::string(24, 's');
+            }),
+            minimal_bytes + 24);
+  EXPECT_GE(memory_with([](TransportParameters& p) {
+              p.google_connection_options = QuicTagVector{1, 2};
+            }),
+            minimal_bytes + 2 * sizeof(QuicTag));
+  EXPECT_GE(memory_with([](TransportParameters& p) {
+              p.custom_parameters[kCustomParameter1] = std::string(30, 'c');
+            }),
+            minimal_bytes + 30);
+
+  // Check preferred_address in two steps so both the struct allocation and its
+  // nested stateless_reset_token payload are verified independently.
+  TransportParameters with_preferred_addr = minimal_params;
+  with_preferred_addr.preferred_address =
+      std::make_unique<TransportParameters::PreferredAddress>();
+  with_preferred_addr.preferred_address->stateless_reset_token.clear();
+  const size_t preferred_addr_bytes = memory_for(with_preferred_addr);
+  EXPECT_GT(preferred_addr_bytes, minimal_bytes);
+
+  with_preferred_addr.preferred_address->stateless_reset_token = reset_token;
+  EXPECT_GE(memory_for(with_preferred_addr),
+            preferred_addr_bytes + reset_token.size());
+}
+
+TEST_F(QuicClientSessionCacheTest,
+       GetStatsTwoTicketInsertionAndPartialDepletion) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+  auto session1 = MakeTestSession();
+  bssl::UniquePtr<SSL_SESSION> session2(
+      SSL_SESSION_copy_without_early_data(session1.get()));
+  ASSERT_NE(session2, nullptr);
+  ASSERT_NE(session2.get(), session1.get());
+
+  // Record single-ticket stats for one origin.
+  QuicClientSessionCache cache;
+  cache.Insert(id, std::move(session1), *params, nullptr);
+  SessionCache::Stats one_ticket = cache.GetStats(clock_.WallNow());
+
+  // A second ticket for the same origin increases memory while keeping
+  // valid_entry_count at 1 (counts resumable origins, not individual tickets).
+  cache.Insert(id, std::move(session2), *params, nullptr);
+  SessionCache::Stats two_tickets = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, two_tickets.valid_entry_count);
+  EXPECT_GT(two_tickets.estimated_memory_bytes,
+            one_ticket.estimated_memory_bytes);
+
+  // Consuming one ticket leaves the entry resumable and restores the exact
+  // single-ticket memory footprint.
+  EXPECT_NE(nullptr, cache.Lookup(id, clock_.WallNow(), ssl_ctx_.get()));
+  SessionCache::Stats after_one_pop = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, after_one_pop.valid_entry_count);
+  EXPECT_EQ(one_ticket.estimated_memory_bytes,
+            after_one_pop.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsClearEarlyDataPreservesStats) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Use two early-data-capable sessions backed by a shared buffer pool so
+  // ClearEarlyData must allocate replacement shells for both sessions[0] and
+  // sessions[1] rather than hitting the no-op UpRef fast path.
+  bssl::UniquePtr<CRYPTO_BUFFER_POOL> pool(CRYPTO_BUFFER_POOL_new());
+  ASSERT_NE(pool, nullptr);
+  bssl::UniquePtr<SSL_CTX> pooled_ctx = MakePooledSslCtx(pool.get());
+  SSL_CTX_set_early_data_enabled(pooled_ctx.get(), 1);
+
+  auto session1 = MakeTestSession(kTimeout, pooled_ctx.get());
+  auto session2 = MakeTestSession(kTimeout, pooled_ctx.get());
+  ASSERT_NE(session1.get(), session2.get());
+  ASSERT_TRUE(SSL_SESSION_early_data_capable(session1.get()));
+  ASSERT_TRUE(SSL_SESSION_early_data_capable(session2.get()));
+
+  QuicClientSessionCache cache;
+  cache.Insert(id, std::move(session1), *params, nullptr);
+  cache.Insert(id, std::move(session2), *params, nullptr);
+  SessionCache::Stats before_clear = cache.GetStats(clock_.WallNow());
+  ASSERT_GT(before_clear.estimated_memory_bytes, 0u);
+
+  // ClearEarlyData swaps both SSL_SESSION shells while preserving tickets and
+  // shared buffers, so occupancy and memory estimate must stay unchanged.
+  cache.ClearEarlyData(id);
+  SessionCache::Stats after_clear = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, after_clear.valid_entry_count);
+  EXPECT_EQ(before_clear.estimated_memory_bytes,
+            after_clear.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsIsValidBoundaries) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Advance away from epoch 0 so timestamps before issue_time do not underflow.
+  clock_.AdvanceTime(QuicTime::Delta::FromSeconds(10));
+  const uint64_t issue_time = clock_.WallNow().ToUNIXSeconds();
+  cache.Insert(id, MakeTestSession(kTimeout), *params, nullptr);
+  const size_t expected_bytes =
+      cache.GetStats(clock_.WallNow()).estimated_memory_bytes;
+  ASSERT_GT(expected_bytes, 0u);
+
+  // Match Lookup()'s 1s clock-skew tolerance: 2s early is invalid, 1s early is
+  // valid, and resident memory is unaffected by the query timestamp.
+  SessionCache::Stats two_secs_before =
+      cache.GetStats(QuicWallTime::FromUNIXSeconds(issue_time - 2));
+  EXPECT_EQ(0u, two_secs_before.valid_entry_count);
+  EXPECT_EQ(expected_bytes, two_secs_before.estimated_memory_bytes);
+
+  SessionCache::Stats one_sec_before =
+      cache.GetStats(QuicWallTime::FromUNIXSeconds(issue_time - 1));
+  EXPECT_EQ(1u, one_sec_before.valid_entry_count);
+  EXPECT_EQ(expected_bytes, one_sec_before.estimated_memory_bytes);
+
+  // Match Lookup()'s strict expiry boundary: valid at expiry-1s, invalid at
+  // exact expiry, still without mutating cached memory.
+  const uint64_t expiry_time = issue_time + kTimeout.ToSeconds();
+  SessionCache::Stats one_sec_before_expiry =
+      cache.GetStats(QuicWallTime::FromUNIXSeconds(expiry_time - 1));
+  EXPECT_EQ(1u, one_sec_before_expiry.valid_entry_count);
+  EXPECT_EQ(expected_bytes, one_sec_before_expiry.estimated_memory_bytes);
+
+  SessionCache::Stats at_expiry =
+      cache.GetStats(QuicWallTime::FromUNIXSeconds(expiry_time));
+  EXPECT_EQ(0u, at_expiry.valid_entry_count);
+  EXPECT_EQ(expected_bytes, at_expiry.estimated_memory_bytes);
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsAccountsForNewToken) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Capture baseline without a NEW_TOKEN frame.
+  QuicClientSessionCache cache;
+  cache.Insert(id, MakeTestSession(), *params, nullptr);
+  SessionCache::Stats baseline = cache.GetStats(clock_.WallNow());
+
+  // Receiving a NEW_TOKEN payload must grow memory by at least the token size.
+  const std::string token(128, 't');
+  cache.OnNewTokenReceived(id, token);
+  SessionCache::Stats with_token = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, with_token.valid_entry_count);
+  EXPECT_GE(with_token.estimated_memory_bytes,
+            baseline.estimated_memory_bytes + token.size());
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsAccountsForApplicationState) {
+  auto params = MakeFakeTransportParams();
+  QuicServerId id("a.com", 443);
+
+  // Capture baseline with no application state attached.
+  QuicClientSessionCache base_cache;
+  base_cache.Insert(id, MakeTestSession(), *params, nullptr);
+  SessionCache::Stats baseline = base_cache.GetStats(clock_.WallNow());
+
+  // Attaching ApplicationState must grow memory by at least its payload size.
+  ApplicationState app_state(256, 0xAB);
+  QuicClientSessionCache app_state_cache;
+  app_state_cache.Insert(id, MakeTestSession(), *params, &app_state);
+  SessionCache::Stats with_app_state =
+      app_state_cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(1u, with_app_state.valid_entry_count);
+  EXPECT_GE(with_app_state.estimated_memory_bytes,
+            baseline.estimated_memory_bytes + app_state.size());
+}
+
+TEST_F(QuicClientSessionCacheTest, GetStatsClearResetsStats) {
+  QuicClientSessionCache cache;
+  auto params = MakeFakeTransportParams();
+
+  // Confirm memory is non-zero before Clear() so a post-Clear() zero result
+  // verifies reclamation rather than an always-zero estimate.
+  cache.Insert(QuicServerId("a.com", 443), MakeTestSession(), *params, nullptr);
+  ASSERT_GT(cache.GetStats(clock_.WallNow()).estimated_memory_bytes, 0u);
+
+  cache.Clear();
+  SessionCache::Stats after_clear = cache.GetStats(clock_.WallNow());
+  EXPECT_EQ(0u, after_clear.valid_entry_count);
+  EXPECT_EQ(0u, after_clear.estimated_memory_bytes);
 }
 
 }  // namespace
