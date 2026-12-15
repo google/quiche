@@ -1117,6 +1117,50 @@ class EndToEndTest : public QuicTestWithParam<TestParams> {
     }
   }
 
+  template <typename Predicate>
+  bool WaitForSessionCache(Predicate predicate) {
+    if (!version_.IsIetfQuic()) {
+      return true;
+    }
+    if (GetClientConnection() == nullptr) {
+      return false;
+    }
+    auto* session_cache = absl::down_cast<QuicClientSessionCache*>(
+        client_->client()->crypto_config()->session_cache());
+    if (session_cache == nullptr) {
+      ADD_FAILURE() << "Missing QuicClientSessionCache";
+      return false;
+    }
+    const QuicServerId server_id = client_->client()->server_id();
+    return client_->WaitUntil(10000, [session_cache, &server_id, &predicate]() {
+      return predicate(session_cache, server_id);
+    });
+  }
+
+  // Waits for the client to cache at least `min_sessions` TLS 1.3 session
+  // tickets (along with HTTP/3 SETTINGS) before disconnecting on an IETF QUIC
+  // connection. Checks cached sessions directly rather than NEW_TOKEN because
+  // QuicClientSessionCache::OnNewTokenReceived() drops a NEW_TOKEN that arrives
+  // before the first NewSessionTicket creates a cache entry.
+  bool WaitForResumptionState(size_t min_sessions = 1) {
+    return WaitForSessionCache(
+        [min_sessions](QuicClientSessionCache* session_cache,
+                       const QuicServerId& server_id) {
+          return QuicClientSessionCachePeer::GetNumSessions(
+                     session_cache, server_id) >= min_sessions;
+        });
+  }
+
+  // Waits for the client to cache a NEW_TOKEN address token on an IETF QUIC
+  // connection.
+  bool WaitForAddressToken() {
+    return WaitForSessionCache([](QuicClientSessionCache* session_cache,
+                                  const QuicServerId& server_id) {
+      return !QuicClientSessionCachePeer::GetToken(session_cache, server_id)
+                  .empty();
+    });
+  }
+
   // TODO(b/154162689) Remove this method once PSK support is added for
   // QUIC+TLS.
   void InitializeAndCheckForTlsPskFailure(bool expect_client_failure = true) {
@@ -2404,6 +2448,8 @@ TEST_P(EndToEndTest, QUICHE_SLOW_TEST(AddressToken)) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
+  ASSERT_TRUE(WaitForAddressToken());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2417,6 +2463,10 @@ TEST_P(EndToEndTest, QUICHE_SLOW_TEST(AddressToken)) {
   EXPECT_TRUE(client_session->EarlyDataAccepted());
   EXPECT_TRUE(client_->client()->EarlyDataAccepted());
 
+  // Wait for the server to finish closing the first connection before pausing.
+  ASSERT_TRUE(server_thread_->WaitUntil(
+      [this]() { return GetDispatcher()->NumSessions() <= 1; },
+      QuicTime::Delta::FromSeconds(10)));
   server_thread_->Pause();
   QuicSpdySession* server_session = GetServerSession();
   QuicConnection* server_connection = GetServerConnection();
@@ -2523,6 +2573,8 @@ TEST_P(EndToEndTest, QUICHE_SLOW_TEST(AddressTokenNotReusedByClient)) {
   SendSynchronousFooRequestAndCheckResponse();
   EXPECT_FALSE(GetClientSession()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
+  ASSERT_TRUE(WaitForAddressToken());
   client_->Disconnect();
 
   QuicClientSessionCache* session_cache =
@@ -2570,6 +2622,7 @@ TEST_P(EndToEndTest, LargePostZeroRTTFailure) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2584,6 +2637,7 @@ TEST_P(EndToEndTest, LargePostZeroRTTFailure) {
   EXPECT_TRUE(client_session->EarlyDataAccepted());
   EXPECT_TRUE(client_->client()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Restart the server so that the 0-RTT handshake will take 1 RTT.
@@ -2621,6 +2675,7 @@ TEST_P(EndToEndTest, MultipleZeroRtt) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2634,6 +2689,7 @@ TEST_P(EndToEndTest, MultipleZeroRtt) {
   EXPECT_TRUE(client_session->EarlyDataAccepted());
   EXPECT_TRUE(client_->client()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   client_->Connect();
@@ -2666,6 +2722,7 @@ TEST_P(EndToEndTest, SynchronousRequestZeroRTTFailure) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2679,6 +2736,7 @@ TEST_P(EndToEndTest, SynchronousRequestZeroRTTFailure) {
   EXPECT_TRUE(client_session->EarlyDataAccepted());
   EXPECT_TRUE(client_->client()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Restart the server so that the 0-RTT handshake will take 1 RTT.
@@ -2722,6 +2780,7 @@ TEST_P(EndToEndTest, LargePostSynchronousRequest) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2740,6 +2799,7 @@ TEST_P(EndToEndTest, LargePostSynchronousRequest) {
              !GetQuicReloadableFlag(quic_require_handshake_confirmation)),
             client_->client()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Restart the server so that the 0-RTT handshake will take 1 RTT.
@@ -2774,6 +2834,7 @@ TEST_P(EndToEndTest, DisableResumption) {
   ASSERT_TRUE(client_session);
   EXPECT_EQ(client_session->GetCryptoStream()->EarlyDataReason(),
             ssl_early_data_no_session_offered);
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   SendSynchronousFooRequestAndCheckResponse();
@@ -2809,6 +2870,7 @@ TEST_P(EndToEndTest, PostZeroRTTRequestDuringHandshake) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // The 0-RTT handshake should succeed.
@@ -2869,6 +2931,7 @@ TEST_P(EndToEndTest, RetransmissionAfterZeroRTTRejectBeforeOneRtt) {
   EXPECT_FALSE(client_->client()->EarlyDataAccepted());
   EXPECT_FALSE(client_->client()->ReceivedInchoateReject());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   client_->Connect();
@@ -2881,6 +2944,7 @@ TEST_P(EndToEndTest, RetransmissionAfterZeroRTTRejectBeforeOneRtt) {
   EXPECT_TRUE(client_session->EarlyDataAccepted());
   EXPECT_TRUE(client_->client()->EarlyDataAccepted());
 
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Restart the server so that the 0-RTT handshake will take 1 RTT.
@@ -7715,6 +7779,7 @@ TEST_P(EndToEndPacketReorderingTest, Buffer0RttRequest) {
   }
   // Finish one request to make sure handshake established.
   client_->SendSynchronousRequest("/foo");
+  ASSERT_TRUE(WaitForResumptionState());
   // Disconnect for next 0-rtt request.
   client_->Disconnect();
 
@@ -8175,6 +8240,7 @@ void EndToEndTest::TestMultiPacketChaosProtection(int num_packets,
         std::make_unique<ClientDelegate>(client));
     EXPECT_TRUE(client->connected());
     EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+    ASSERT_TRUE(WaitForResumptionState());
     client_->Disconnect();
     copying_writer = new ChaosPacketWriter(version_, drop_first_packet);
     client_writer_ = copying_writer;
@@ -8541,6 +8607,7 @@ TEST_P(EndToEndTest, TlsResumptionEnabledOnTheFly) {
   EXPECT_EQ(client_session->GetCryptoStream()->EarlyDataReason(),
             ssl_early_data_no_session_offered);
   EXPECT_FALSE(client_session->EarlyDataAccepted());
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Send the third request in 0RTT.
@@ -8567,6 +8634,7 @@ TEST_P(EndToEndTest, TlsResumptionDisabledOnTheFly) {
   QuicSpdyClientSession* client_session = GetClientSession();
   ASSERT_TRUE(client_session);
   EXPECT_FALSE(client_session->EarlyDataAccepted());
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Send the second request in 0RTT.
@@ -8576,6 +8644,10 @@ TEST_P(EndToEndTest, TlsResumptionDisabledOnTheFly) {
   client_session = GetClientSession();
   ASSERT_TRUE(client_session);
   EXPECT_TRUE(client_session->EarlyDataAccepted());
+  // Ensure two cached tickets before disabling resumption: the third request
+  // consumes one and calls ClearEarlyData() on the second, so the loop below
+  // sees ssl_early_data_unsupported_for_session.
+  ASSERT_TRUE(WaitForResumptionState(/*min_sessions=*/2));
   client_->Disconnect();
 
   SetQuicFlag(quic_disable_server_tls_resumption, true);
@@ -8632,6 +8704,7 @@ TEST_P(EndToEndTest, TlsSessionTicketCreationTime) {
   EXPECT_FALSE(client_session->GetCryptoStream()
                    ->GetSessionTicketCreationTime()
                    .has_value());
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Send the second request in 0RTT / Resumption.
@@ -10098,6 +10171,7 @@ TEST_P(EndToEndTest, BundleCryptoWithOtherFrames) {
     return;
   }
   SendSynchronousFooRequestAndCheckResponse();
+  ASSERT_TRUE(WaitForResumptionState());
   client_->Disconnect();
 
   // Connect again using 0-RTT resumption.

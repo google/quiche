@@ -5,6 +5,9 @@
 #ifndef QUICHE_QUIC_TEST_TOOLS_QUIC_CLIENT_SESSION_CACHE_PEER_H_
 #define QUICHE_QUIC_TEST_TOOLS_QUIC_CLIENT_SESSION_CACHE_PEER_H_
 
+#include <cstddef>
+#include <string>
+
 #include "quiche/quic/core/crypto/quic_client_session_cache.h"
 
 namespace quic {
@@ -24,6 +27,21 @@ class QuicClientSessionCachePeer {
   static bool HasEntry(QuicClientSessionCache* cache,
                        const QuicServerId& server_id) {
     return cache->cache_.Lookup(server_id.cache_key()) != cache->cache_.end();
+  }
+
+  static size_t GetNumSessions(QuicClientSessionCache* cache,
+                               const QuicServerId& server_id) {
+    auto iter = cache->cache_.Lookup(server_id.cache_key());
+    if (iter == cache->cache_.end()) {
+      return 0;
+    }
+    size_t count = 0;
+    for (const auto& session : iter->second->sessions) {
+      if (session != nullptr) {
+        ++count;
+      }
+    }
+    return count;
   }
 };
 
