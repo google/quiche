@@ -1,8 +1,10 @@
 #ifndef QUICHE_HTTP2_ADAPTER_TEST_UTILS_H_
 #define QUICHE_HTTP2_ADAPTER_TEST_UTILS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -10,6 +12,7 @@
 #include "quiche/http2/adapter/chunked_buffer.h"
 #include "quiche/http2/adapter/data_source.h"
 #include "quiche/http2/adapter/http2_protocol.h"
+#include "quiche/http2/adapter/http2_visitor_interface.h"
 #include "quiche/http2/adapter/mock_http2_visitor.h"
 #include "quiche/http2/core/spdy_protocol.h"
 #include "quiche/common/http/http_header_block.h"
@@ -19,6 +22,71 @@
 namespace http2 {
 namespace adapter {
 namespace test {
+
+// Lightweight no-op visitor for benchmarks and tests that don't need GMock.
+class QUICHE_NO_EXPORT NoOpHttp2Visitor : public Http2VisitorInterface {
+ public:
+  int64_t OnReadyToSend(absl::string_view serialized) override {
+    return static_cast<int64_t>(serialized.size());
+  }
+  DataFrameHeaderInfo OnReadyToSendDataForStream(Http2StreamId,
+                                                 size_t) override {
+    return {0, false, false};
+  }
+  bool SendDataFrame(Http2StreamId, absl::string_view, size_t) override {
+    return true;
+  }
+  void OnConnectionError(ConnectionError) override {}
+  bool OnFrameHeader(Http2StreamId, size_t, uint8_t, uint8_t) override {
+    return true;
+  }
+  void OnSettingsStart() override {}
+  void OnSetting(Http2Setting) override {}
+  void OnSettingsEnd() override {}
+  void OnSettingsAck() override {}
+  bool OnBeginHeadersForStream(Http2StreamId) override { return true; }
+  OnHeaderResult OnHeaderForStream(Http2StreamId, absl::string_view,
+                                   absl::string_view) override {
+    return OnHeaderResult::HEADER_OK;
+  }
+  bool OnEndHeadersForStream(Http2StreamId) override { return true; }
+  bool OnDataPaddingLength(Http2StreamId, size_t) override { return true; }
+  bool OnBeginDataForStream(Http2StreamId, size_t) override { return true; }
+  bool OnDataForStream(Http2StreamId, absl::string_view) override {
+    return true;
+  }
+  bool OnEndStream(Http2StreamId) override { return true; }
+  void OnRstStream(Http2StreamId, Http2ErrorCode) override {}
+  bool OnCloseStream(Http2StreamId, Http2ErrorCode) override { return true; }
+  void OnPriorityForStream(Http2StreamId, Http2StreamId, int, bool) override {}
+  void OnPing(Http2PingId, bool) override {}
+  void OnPushPromiseForStream(Http2StreamId, Http2StreamId) override {}
+  bool OnGoAway(Http2StreamId, Http2ErrorCode, absl::string_view) override {
+    return true;
+  }
+  void OnWindowUpdate(Http2StreamId, int) override {}
+  int OnBeforeFrameSent(uint8_t, Http2StreamId, size_t, uint8_t) override {
+    return 0;
+  }
+  int OnFrameSent(uint8_t, Http2StreamId, size_t, uint8_t, uint32_t) override {
+    return 0;
+  }
+  bool OnInvalidFrame(Http2StreamId, InvalidFrameError) override {
+    return true;
+  }
+  void OnBeginMetadataForStream(Http2StreamId, size_t) override {}
+  bool OnMetadataForStream(Http2StreamId, absl::string_view) override {
+    return true;
+  }
+  bool OnMetadataEndForStream(Http2StreamId) override { return true; }
+  std::pair<int64_t, bool> PackMetadataForStream(Http2StreamId, uint8_t*,
+                                                 size_t) override {
+    return {0, true};
+  }
+  void OnLocalFlowControlExhausted(Http2StreamId) override {}
+  void OnRemoteFlowControlExhausted(Http2StreamId) override {}
+  void OnErrorDebug(absl::string_view) override {}
+};
 
 class QUICHE_NO_EXPORT TestVisitor
     : public testing::StrictMock<MockHttp2Visitor> {
