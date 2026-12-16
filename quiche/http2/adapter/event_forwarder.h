@@ -1,8 +1,6 @@
 #ifndef QUICHE_HTTP2_ADAPTER_EVENT_FORWARDER_H_
 #define QUICHE_HTTP2_ADAPTER_EVENT_FORWARDER_H_
 
-#include <functional>
-
 #include "quiche/http2/core/http2_frame_decoder_adapter.h"
 #include "quiche/common/platform/api/quiche_export.h"
 #include "quiche/common/quiche_callbacks.h"

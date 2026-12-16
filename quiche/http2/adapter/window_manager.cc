@@ -33,7 +33,7 @@ WindowManager::WindowManager(int64_t window_size_limit,
       window_(window_size_limit),
       buffered_(0),
       listener_(std::move(listener)),
-      should_window_update_fn_(std::move(should_window_update_fn)),
+      should_window_update_fn_(should_window_update_fn),
       update_window_on_notify_(update_window_on_notify) {
   if (!should_window_update_fn_) {
     should_window_update_fn_ = DefaultShouldWindowUpdateFn;
