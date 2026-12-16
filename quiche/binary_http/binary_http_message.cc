@@ -183,6 +183,10 @@ absl::StatusOr<BinaryHttpResponse> DecodeKnownLengthResponse(
       reading_response_control_data = false;
     }
   }
+  if (status_code < kMinFinalStatusCode || status_code > kMaxFinalStatusCode) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid response status code: ", status_code));
+  }
   BinaryHttpResponse response(status_code);
   for (const auto& informational_response : informational_responses) {
     if (const absl::Status status = response.AddInformationalResponse(
@@ -964,10 +968,11 @@ BinaryHttpResponse::IndeterminateLengthEncoder::EncodeInformationalResponse(
           IndeterminateLengthMessageSection::kFramingIndicator &&
       current_section_ !=
           IndeterminateLengthMessageSection::kInformationalOrFinalStatusCode) {
+    const IndeterminateLengthMessageSection previous_section = current_section_;
     current_section_ = IndeterminateLengthMessageSection::kEnd;
     return absl::InvalidArgumentError(absl::StrCat(
         "EncodeInformationalResponse called in incorrect section: ",
-        GetMessageSectionString(current_section_)));
+        GetMessageSectionString(previous_section)));
   }
   if (status_code < kMinInformationalStatusCode ||
       status_code > kMaxInformationalStatusCode) {
@@ -979,6 +984,7 @@ BinaryHttpResponse::IndeterminateLengthEncoder::EncodeInformationalResponse(
   absl::StatusOr<std::string> data = EncodeFieldSection(status_code, fields);
   if (!data.ok()) {
     current_section_ = IndeterminateLengthMessageSection::kEnd;
+    return data;
   }
   current_section_ =
       IndeterminateLengthMessageSection::kInformationalOrFinalStatusCode;
@@ -992,10 +998,11 @@ BinaryHttpResponse::IndeterminateLengthEncoder::EncodeHeaders(
           IndeterminateLengthMessageSection::kFramingIndicator &&
       current_section_ !=
           IndeterminateLengthMessageSection::kInformationalOrFinalStatusCode) {
+    const IndeterminateLengthMessageSection previous_section = current_section_;
     current_section_ = IndeterminateLengthMessageSection::kEnd;
     return absl::InvalidArgumentError(
         absl::StrCat("EncodeHeaders called in incorrect section: ",
-                     GetMessageSectionString(current_section_)));
+                     GetMessageSectionString(previous_section)));
   }
   if (status_code < kMinFinalStatusCode || status_code > kMaxFinalStatusCode) {
     current_section_ = IndeterminateLengthMessageSection::kEnd;
@@ -1016,10 +1023,11 @@ absl::StatusOr<std::string>
 BinaryHttpResponse::IndeterminateLengthEncoder::EncodeBodyChunks(
     absl::Span<const absl::string_view> body_chunks, bool body_chunks_done) {
   if (current_section_ != IndeterminateLengthMessageSection::kBody) {
+    const IndeterminateLengthMessageSection previous_section = current_section_;
     current_section_ = IndeterminateLengthMessageSection::kEnd;
     return absl::InvalidArgumentError(
         absl::StrCat("EncodeBodyChunks called in incorrect section: ",
-                     GetMessageSectionString(current_section_)));
+                     GetMessageSectionString(previous_section)));
   }
   absl::StatusOr<std::string> result =
       EncodeBodyChunksImpl(body_chunks, body_chunks_done);
@@ -1037,10 +1045,11 @@ absl::StatusOr<std::string>
 BinaryHttpResponse::IndeterminateLengthEncoder::EncodeTrailers(
     absl::Span<const FieldView> trailers) {
   if (current_section_ != IndeterminateLengthMessageSection::kTrailer) {
+    const IndeterminateLengthMessageSection previous_section = current_section_;
     current_section_ = IndeterminateLengthMessageSection::kEnd;
     return absl::InvalidArgumentError(
         absl::StrCat("EncodeTrailers called in incorrect section: ",
-                     GetMessageSectionString(current_section_)));
+                     GetMessageSectionString(previous_section)));
   }
 
   absl::StatusOr<std::string> data =
