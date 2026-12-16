@@ -151,6 +151,60 @@ TEST(HuffmanBitBufferTest, AppendBytesUnaligned) {
       << "\n expected: " << expected;
 }
 
+TEST(HuffmanBitBufferTest, AppendBytesUnalignedEightOrMoreBytes) {
+  // count_ = 7 (free_count = 57): 7 bytes fit from an 8-byte input, and bits
+  // from the unconsumed 8th byte (0xff) must not leak into accumulator_.
+  HuffmanBitBuffer bb;
+  EXPECT_EQ(bb.AppendBytes("\xff", /*enable_optimizations=*/true), 1u);
+  bb.ConsumeBits(1);
+  EXPECT_EQ(bb.count(), 7u) << bb;
+
+  const absl::string_view eight_bytes("\x11\x22\x33\x44\x55\x66\x7f\xff", 8);
+  EXPECT_EQ(bb.AppendBytes(eight_bytes, /*enable_optimizations=*/true), 7u);
+  EXPECT_EQ(bb.count(), 63u) << bb;
+  EXPECT_EQ(bb.free_count(), 1u) << bb;
+  const HuffmanAccumulator expected_63 =
+      (HuffmanAccumulator{0xfe} << 56) |
+      (HuffmanAccumulator{0x1122334455667f} << 1);
+  EXPECT_EQ(bb.value(), expected_63) << bb;
+
+  // Consuming 56 bits leaves the 7 trailing 1-bits of 0x7f with all lower bits
+  // cleared, so InputProperlyTerminated() must succeed.
+  bb.ConsumeBits(56);
+  EXPECT_EQ(bb.count(), 7u) << bb;
+  EXPECT_TRUE(bb.InputProperlyTerminated()) << bb;
+
+  // count_ = 49 (free_count = 15): only 1 byte fits from an 8-byte input, and
+  // the low 7 bits must stay zero so a subsequent append is not corrupted.
+  HuffmanBitBuffer bb2;
+  EXPECT_EQ(
+      bb2.AppendBytes(absl::string_view("\x11\x22\x33\x44\x55\x66\x77\x88", 8),
+                      /*enable_optimizations=*/true),
+      8u);
+  bb2.ConsumeBits(15);
+  EXPECT_EQ(bb2.count(), 49u) << bb2;
+  EXPECT_EQ(bb2.free_count(), 15u) << bb2;
+
+  EXPECT_EQ(
+      bb2.AppendBytes(absl::string_view("\x99\xff\xff\xff\xff\xff\xff\xff", 8),
+                      /*enable_optimizations=*/true),
+      1u);
+  EXPECT_EQ(bb2.count(), 57u) << bb2;
+  EXPECT_EQ(bb2.free_count(), 7u) << bb2;
+
+  HuffmanAccumulator expected_57 =
+      (HuffmanAccumulator{0x1122334455667788} << 15) |
+      (HuffmanAccumulator{0x99} << 7);
+  EXPECT_EQ(bb2.value(), expected_57) << bb2;
+
+  bb2.ConsumeBits(57);
+  EXPECT_EQ(bb2.value(), 0u) << bb2;
+  EXPECT_EQ(bb2.AppendBytes(absl::string_view("\x00", 1),
+                            /*enable_optimizations=*/true),
+            1u);
+  EXPECT_EQ(bb2.value(), 0u) << bb2;
+}
+
 class HpackHuffmanDecoderTest : public RandomDecoderTest {
  protected:
   HpackHuffmanDecoderTest() {

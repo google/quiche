@@ -499,8 +499,12 @@ size_t HuffmanBitBuffer::AppendBytes(absl::string_view input,
     std::memcpy(&loaded, input.data(), sizeof(loaded));
     loaded = quiche::QuicheEndian::NetToHost64(loaded);
     const size_t bytes_to_add = std::min<size_t>(free_cnt / 8, 8);
-    accumulator_ |= (loaded >> count_);
-    count_ += (bytes_to_add * 8);
+    const size_t bits_to_add = bytes_to_add * 8;
+    // Mask out unconsumed trailing bytes so bits below count_ stay zero.
+    const uint64_t mask = ~uint64_t{0}
+                          << (kHuffmanAccumulatorBitCount - bits_to_add);
+    accumulator_ |= ((loaded & mask) >> count_);
+    count_ += bits_to_add;
     return bytes_to_add;
   }
 
