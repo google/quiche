@@ -433,5 +433,24 @@ TEST(StableBlockListTest, FreeListCorruptionRegressionTest) {
   EXPECT_THAT(elements, ::testing::ElementsAre(30, 40, 50, 60, 70));
 }
 
+TEST(StableBlockListTest, OverAlignedElementType) {
+  struct alignas(64) OverAligned {
+    int value;
+  };
+  // Allocate multiple lists so ControlBlock (alignof == 8) is not guaranteed to
+  // land on a 64-byte boundary, exercising InsertToEnd() on an empty list with
+  // an over-aligned Block type under -fsanitize=alignment.
+  std::vector<StableBlockList<OverAligned, 4>> lists(16);
+  for (int i = 0; i < 16; ++i) {
+    lists[i].push_back(OverAligned{i});
+    lists[i].push_back(OverAligned{i + 100});
+    EXPECT_EQ(lists[i].size(), 2);
+    EXPECT_EQ(lists[i].front().value, i);
+    EXPECT_EQ(lists[i].back().value, i + 100);
+    lists[i].erase(lists[i].begin());
+    EXPECT_EQ(lists[i].front().value, i + 100);
+  }
+}
+
 }  // namespace
 }  // namespace quiche

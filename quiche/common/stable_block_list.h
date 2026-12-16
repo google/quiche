@@ -519,7 +519,7 @@ class StableBlockList {                            // QUICHE_NO_EXPORT
 
     BlockHeader* sentinel = &control_block_->sentinel;
     BlockHeader* tail_header = sentinel->prev;
-    Block* tail = static_cast<Block*>(tail_header);
+    Block* tail = nullptr;
 
     int insert_idx = 0;
     bool need_new_block = false;
@@ -527,6 +527,7 @@ class StableBlockList {                            // QUICHE_NO_EXPORT
     if (tail_header == sentinel) {
       need_new_block = true;
     } else {
+      tail = static_cast<Block*>(tail_header);
       int k = HighestBitIndex(tail->occupancy, -1);
       if (k < static_cast<int>(BlockCapacity) - 1) {
         insert_idx = k + 1;
