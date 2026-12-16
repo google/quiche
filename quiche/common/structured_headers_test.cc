@@ -724,12 +724,6 @@ TEST(StructuredHeaderTest, DictionaryConstructors) {
   EXPECT_EQ(1U, dict_copy.size());
   EXPECT_EQ(dict, dict_copy);
 
-  const Dictionary dict_init{{{key0, member0}, {key1, member1}}};
-  EXPECT_FALSE(dict_init.empty());
-  EXPECT_EQ(2U, dict_init.size());
-  EXPECT_EQ(member0, dict_init.at(key0));
-  EXPECT_EQ(member1, dict_init.at(key1));
-
   const Dictionary dict_unique(Dictionary::unique_keys,
                                {{key0, member0}, {key1, member1}});
   EXPECT_FALSE(dict_unique.empty());

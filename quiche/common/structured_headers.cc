@@ -1012,8 +1012,6 @@ Dictionary::Dictionary(unique_keys_t,
     return true;
   }()) << "Dictionary initialized with duplicate keys";
 }
-Dictionary::Dictionary(std::vector<DictionaryMember> members) noexcept
-    : members_(std::move(members)) {}
 Dictionary::~Dictionary() = default;
 Dictionary::iterator Dictionary::begin() { return members_.begin(); }
 Dictionary::const_iterator Dictionary::begin() const {
