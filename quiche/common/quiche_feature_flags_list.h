@@ -9,7 +9,6 @@
 #if defined(QUICHE_FLAG)
 
 QUICHE_FLAG(bool, quiche_reloadable_flag_enable_h3_origin_frame, false, true, "If true, enables support for parsing HTTP/3 ORIGIN frames.")
-QUICHE_FLAG(bool, quiche_reloadable_flag_hpack_huffman_decoder_optimizations, true, true, "If true, enables a few optimizations in HpackHuffmanDecoder.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_http2_nghttp2_callback_compatibility, false, true, "If true, add callbacks to preserve nghttp2 1.66.0 invalid header and invalid DATA frame callback behavior in NgHttp2Adapter.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_ack_delay_floor_smoothed_rtt, false, false, "When true and the AKDF connection option is received, the minimum QUIC delayed ack timer during ack decimation is min(1ms, SmoothedRTT) instead of 1ms.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_act_upon_invalid_header, true, true, "If true, reject or send error response code upon receiving invalid request or response headers.")

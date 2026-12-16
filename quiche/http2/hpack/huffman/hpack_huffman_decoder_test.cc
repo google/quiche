@@ -16,7 +16,6 @@
 #include "quiche/http2/decoder/decode_status.h"
 #include "quiche/http2/test_tools/random_decoder_test_base.h"
 #include "quiche/common/platform/api/quiche_expect_bug.h"
-#include "quiche/common/platform/api/quiche_flags.h"
 #include "quiche/common/platform/api/quiche_test.h"
 
 namespace http2 {
@@ -40,8 +39,7 @@ TEST(HuffmanBitBufferTest, AppendBytesAligned) {
   absl::string_view sp(s);
 
   HuffmanBitBuffer bb;
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_TRUE(sp.empty());
   EXPECT_FALSE(bb.IsEmpty()) << bb;
   EXPECT_FALSE(bb.InputProperlyTerminated());
@@ -53,8 +51,7 @@ TEST(HuffmanBitBufferTest, AppendBytesAligned) {
   s.push_back('\x44');
   sp = s;
 
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_TRUE(sp.empty());
   EXPECT_EQ(bb.count(), 32u) << bb;
   EXPECT_EQ(bb.free_count(), 32u) << bb;
@@ -68,16 +65,14 @@ TEST(HuffmanBitBufferTest, AppendBytesAligned) {
   s.push_back('\x99');
   sp = s;
 
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_EQ(sp.size(), 1u);
   EXPECT_EQ('\x99', sp[0]);
   EXPECT_EQ(bb.count(), 64u) << bb;
   EXPECT_EQ(bb.free_count(), 0u) << bb;
   EXPECT_EQ(bb.value(), HuffmanAccumulator(0x1122334455667788LL)) << bb;
 
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_EQ(sp.size(), 1u);
   EXPECT_EQ('\x99', sp[0]);
   EXPECT_EQ(bb.count(), 64u) << bb;
@@ -93,8 +88,7 @@ TEST(HuffmanBitBufferTest, ConsumeBits) {
   absl::string_view sp(s);
 
   HuffmanBitBuffer bb;
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_TRUE(sp.empty());
 
   bb.ConsumeBits(1);
@@ -126,8 +120,7 @@ TEST(HuffmanBitBufferTest, AppendBytesUnaligned) {
   absl::string_view sp(s);
 
   HuffmanBitBuffer bb;
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_EQ(sp.size(), 5u);
   EXPECT_FALSE(bb.InputProperlyTerminated());
 
@@ -139,8 +132,7 @@ TEST(HuffmanBitBufferTest, AppendBytesUnaligned) {
   expected <<= 15;
   EXPECT_EQ(bb.value(), expected);
 
-  sp.remove_prefix(bb.AppendBytes(
-      sp, GetQuicheReloadableFlag(hpack_huffman_decoder_optimizations)));
+  sp.remove_prefix(bb.AppendBytes(sp));
   EXPECT_EQ(sp.size(), 4u);
   EXPECT_EQ(bb.count(), 57u) << bb;
   EXPECT_EQ(bb.free_count(), 7u) << bb;
@@ -155,12 +147,12 @@ TEST(HuffmanBitBufferTest, AppendBytesUnalignedEightOrMoreBytes) {
   // count_ = 7 (free_count = 57): 7 bytes fit from an 8-byte input, and bits
   // from the unconsumed 8th byte (0xff) must not leak into accumulator_.
   HuffmanBitBuffer bb;
-  EXPECT_EQ(bb.AppendBytes("\xff", /*enable_optimizations=*/true), 1u);
+  EXPECT_EQ(bb.AppendBytes("\xff"), 1u);
   bb.ConsumeBits(1);
   EXPECT_EQ(bb.count(), 7u) << bb;
 
   const absl::string_view eight_bytes("\x11\x22\x33\x44\x55\x66\x7f\xff", 8);
-  EXPECT_EQ(bb.AppendBytes(eight_bytes, /*enable_optimizations=*/true), 7u);
+  EXPECT_EQ(bb.AppendBytes(eight_bytes), 7u);
   EXPECT_EQ(bb.count(), 63u) << bb;
   EXPECT_EQ(bb.free_count(), 1u) << bb;
   const HuffmanAccumulator expected_63 =
@@ -178,16 +170,14 @@ TEST(HuffmanBitBufferTest, AppendBytesUnalignedEightOrMoreBytes) {
   // the low 7 bits must stay zero so a subsequent append is not corrupted.
   HuffmanBitBuffer bb2;
   EXPECT_EQ(
-      bb2.AppendBytes(absl::string_view("\x11\x22\x33\x44\x55\x66\x77\x88", 8),
-                      /*enable_optimizations=*/true),
+      bb2.AppendBytes(absl::string_view("\x11\x22\x33\x44\x55\x66\x77\x88", 8)),
       8u);
   bb2.ConsumeBits(15);
   EXPECT_EQ(bb2.count(), 49u) << bb2;
   EXPECT_EQ(bb2.free_count(), 15u) << bb2;
 
   EXPECT_EQ(
-      bb2.AppendBytes(absl::string_view("\x99\xff\xff\xff\xff\xff\xff\xff", 8),
-                      /*enable_optimizations=*/true),
+      bb2.AppendBytes(absl::string_view("\x99\xff\xff\xff\xff\xff\xff\xff", 8)),
       1u);
   EXPECT_EQ(bb2.count(), 57u) << bb2;
   EXPECT_EQ(bb2.free_count(), 7u) << bb2;
@@ -199,9 +189,7 @@ TEST(HuffmanBitBufferTest, AppendBytesUnalignedEightOrMoreBytes) {
 
   bb2.ConsumeBits(57);
   EXPECT_EQ(bb2.value(), 0u) << bb2;
-  EXPECT_EQ(bb2.AppendBytes(absl::string_view("\x00", 1),
-                            /*enable_optimizations=*/true),
-            1u);
+  EXPECT_EQ(bb2.AppendBytes(absl::string_view("\x00", 1)), 1u);
   EXPECT_EQ(bb2.value(), 0u) << bb2;
 }
 
@@ -302,24 +290,6 @@ TEST_F(HpackHuffmanDecoderTest, SpecResponseExamples) {
     EXPECT_TRUE(decoder.Decode(huffman_encoded, &buffer)) << decoder;
     EXPECT_TRUE(decoder.InputProperlyTerminated()) << decoder;
     EXPECT_EQ(buffer, plain_string);
-  }
-}
-
-TEST(HpackHuffmanDecoderStandaloneTest, ReloadableFlag8BitTable) {
-  std::string huffman_encoded;
-  ASSERT_TRUE(
-      absl::HexStringToBytes("f1e3c2e5f23a6ba0ab90f4ff", &huffman_encoded));
-  std::string plain_string = "www.example.com";
-
-  for (bool flag_value : {false, true}) {
-    SetQuicheReloadableFlag(hpack_huffman_decoder_optimizations, flag_value);
-    HpackHuffmanDecoder decoder;
-    std::string buffer;
-    EXPECT_TRUE(decoder.Decode(huffman_encoded, &buffer))
-        << "Failed when flag is " << flag_value;
-    EXPECT_TRUE(decoder.InputProperlyTerminated())
-        << "Failed when flag is " << flag_value;
-    EXPECT_EQ(buffer, plain_string) << "Failed when flag is " << flag_value;
   }
 }
 
