@@ -541,8 +541,7 @@ TEST_F(MoqtFramerSimpleTest, FetchEndBeforeStart) {
   EXPECT_QUIC_BUG(buffer = framer_.SerializeFetch(fetch),
                   "Invalid FETCH object range");
   EXPECT_EQ(buffer.size(), 0);
-  std::get<StandaloneFetch>(fetch.fetch).end_location =
-      Location{0, kMaxObjectId};
+  fetch.fetch.end_location = Location{0, kMaxObjectId};
   EXPECT_QUIC_BUG(buffer = framer_.SerializeFetch(fetch),
                   "Invalid FETCH object range");
   EXPECT_EQ(buffer.size(), 0);
@@ -558,22 +557,6 @@ TEST_F(MoqtFramerSimpleTest, FetchOkWholeGroup) {
   quiche::QuicheBuffer buffer = framer_.SerializeFetchOk(fetch_ok);
   // Check that object ID is zero.
   EXPECT_EQ(static_cast<uint8_t>(buffer.AsSpan()[5]), 0);
-}
-
-TEST_F(MoqtFramerSimpleTest, RelativeJoiningFetch) {
-  RelativeJoiningFetchMessage message;
-  MoqtFetch fetch = std::get<MoqtFetch>(message.structured_data());
-  quiche::QuicheBuffer buffer = framer_.SerializeFetch(fetch);
-  EXPECT_EQ(buffer.size(), message.total_message_size());
-  EXPECT_EQ(buffer.AsStringView(), message.PacketSample());
-}
-
-TEST_F(MoqtFramerSimpleTest, AbsoluteJoiningFetch) {
-  AbsoluteJoiningFetchMessage message;
-  MoqtFetch fetch = std::get<MoqtFetch>(message.structured_data());
-  quiche::QuicheBuffer buffer = framer_.SerializeFetch(fetch);
-  EXPECT_EQ(buffer.size(), message.total_message_size());
-  EXPECT_EQ(buffer.AsStringView(), message.PacketSample());
 }
 
 TEST_F(MoqtFramerSimpleTest, GoAwayNewSessionUriTooLong) {

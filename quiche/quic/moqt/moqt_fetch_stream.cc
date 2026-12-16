@@ -60,32 +60,6 @@ MoqtFetchRequestStream::MoqtFetchRequestStream(
   });
 }
 
-MoqtFetchRequestStream::MoqtFetchRequestStream(
-    MoqtFramer* framer, const MoqtControlMessageParser& message_parser,
-    uint64_t request_id, const FullTrackName& name, uint64_t joining_request_id,
-    uint64_t joining_start, bool relative, MessageParameters parameters,
-    UpstreamFetchTask* absl_nonnull task,
-    SessionErrorCallback session_error_callback,
-    FetchResponseCallback response_callback,
-    RemoveFetchCallback delete_callback)
-    : MoqtBidiStreamBase(framer, message_parser,
-                         std::move(session_error_callback)),
-      ObjectSubscriber(name, request_id, parameters, this),
-      start_(relative ? Location(0, 0) : Location(joining_start, 0)),
-      end_(Location(kMaxGroupId, kMaxObjectId)),
-      joining_request_id_(joining_request_id),
-      relative_groups_(relative ? std::make_optional(joining_start)
-                                : std::nullopt),
-      task_(std::move(task)),
-      response_callback_(std::move(response_callback)),
-      remove_callback_(std::move(delete_callback)) {
-  // This is a temporary callback until the data stream arrives.
-  task_->set_task_destroyed_callback([this]() {
-    task_ = nullptr;
-    Reset(kResetCodeCancelled);
-  });
-}
-
 void MoqtFetchRequestStream::OnStreamOpened(
     webtransport::StreamVisitor* stream) {
   // Remove the stream from the request ID map, because no other stream can be
@@ -122,13 +96,7 @@ void MoqtFetchRequestStream::OnStreamBound() {
   MoqtFetch fetch;
   fetch.request_id = request_id();
   fetch.parameters = const_parameters();
-  if (!joining_request_id_.has_value()) {
-    fetch.fetch = StandaloneFetch(full_track_name(), start_, end_);
-  } else if (relative_groups_.has_value()) {
-    fetch.fetch = JoiningFetchRelative(*joining_request_id_, *relative_groups_);
-  } else {
-    fetch.fetch = JoiningFetchAbsolute(*joining_request_id_, start_.group);
-  }
+  fetch.fetch = StandaloneFetch(full_track_name(), start_, end_);
   SendOrBufferMessageOrFatal(framer()->SerializeFetch(fetch));
 }
 
@@ -163,11 +131,6 @@ absl::Status MoqtFetchRequestStream::OnControlMessage(
     return absl::OkStatus();
   }
   QUIC_DLOG(INFO) << "Received the FETCH_OK for " << full_track_name();
-  if (relative_groups_.has_value() &&
-      (*relative_groups_ < message.end_location.group)) {
-    start_ = Location(message.end_location.group - *relative_groups_, 0);
-    relative_groups_.reset();
-  }
   end_ = std::min(end_, message.end_location);
   FetchResponseCallback response_callback = std::move(response_callback_);
   response_callback_ = nullptr;
@@ -252,15 +215,13 @@ MoqtFetchResponseStream::MoqtFetchResponseStream(
     MoqtPublisher* absl_nonnull application,
     SessionErrorCallback session_error_callback,
     ValidateRequestIdCallback validate_request_id,
-    OpenStreamCallback open_stream_callback,
-    GetSubscriptionCallback get_subscription_callback)
+    OpenStreamCallback open_stream_callback)
     : MoqtBidiStreamBase(framer, message_parser,
                          std::move(session_error_callback)),
       data_stream_(nullptr),
       application_(application),
       validate_request_id_(std::move(validate_request_id)),
       open_stream_callback_(std::move(open_stream_callback)),
-      get_subscription_callback_(std::move(get_subscription_callback)),
       weak_ptr_factory_(this) {}
 
 absl::Status MoqtFetchResponseStream::OnRawControlMessage(
@@ -301,115 +262,25 @@ absl::Status MoqtFetchResponseStream::OnControlMessage(
         const auto& error = std::get<MoqtRequestErrorInfo>(result);
         stream->CheckStatus(stream->SendRequestError(error));
       };
-  if (std::holds_alternative<StandaloneFetch>(message.fetch)) {
-    const StandaloneFetch& standalone_fetch =
-        std::get<StandaloneFetch>(message.fetch);
-    FullTrackName track_name = standalone_fetch.full_track_name;
-    if (track_name.DoesNotExist()) {
-      return SendRequestError(RequestErrorCode::kDoesNotExist,
-                              /*retry_interval=*/std::nullopt,
-                              "Reserved track name");
-    }
-    std::shared_ptr<MoqtTrackPublisher> track_publisher =
-        application_->GetTrack(track_name);
-    if (track_publisher == nullptr) {
-      QUIC_DLOG(INFO) << "FETCH for " << track_name
-                      << " rejected by the application: not found";
-      return SendRequestError(RequestErrorCode::kDoesNotExist, std::nullopt,
-                              "not found");
-    }
-    QUIC_DLOG(INFO) << "Received a StandaloneFETCH for " << track_name;
-    fetch = track_publisher->StandaloneFetch(
-        standalone_fetch.start_location, standalone_fetch.end_location,
-        group_order, std::move(response_callback));
-  } else {
-    // Joining Fetch.
-    // TODO(martinduke): There are some gaps in this implementation that are
-    // relevant to draft-18 Joining FETCH but not later drafts, where it occurs
-    // on the SUBSCRIBE stream and therefore does not need a reference request
-    // ID:
-    // 1. draft-18 is ambiguous about whether to use the original request ID or
-    // the request ID of a REQUEST_UPDATE. Our current request ID tracking data
-    // structures and callbacks are not well-equipped to track multiple request
-    // IDs per subscription. There are good reasons to use the REQUEST_UPDATE
-    // ID: it can prevent a FETCH from failing because forward is set to zero.
-    // However, our draft-18 implementation will fail any joining FETCH that
-    // beats such a REQUEST_UPDATE.
-    // 2. It's hard to distinguish between a request ID that used to exist and
-    // one that has yet to arrive. It would be best to use
-    // MoqtSession::next_incoming_request_id to guess if the request is new or
-    // old, and buffer the stream if it's new.
-    //
-    // draft-18 is a candidate for long term support, but it may not be worth it
-    // to fix problems that don't exist in future drafts if joining FETCH is
-    // not important to early-deployed use cases.
-    uint64_t joining_request_id =
-        std::holds_alternative<JoiningFetchRelative>(message.fetch)
-            ? std::get<JoiningFetchRelative>(message.fetch).joining_request_id
-            : std::get<JoiningFetchAbsolute>(message.fetch).joining_request_id;
-    if (get_subscription_callback_ == nullptr) {
-      QUIC_DLOG(INFO)
-          << "Received a JOINING_FETCH without subscription callback";
-      return SendRequestError(RequestErrorCode::kInternalError, std::nullopt,
-                              "Internal error");
-    }
-    LivePublisher* subscription =
-        std::move(get_subscription_callback_)(joining_request_id);
-    get_subscription_callback_ = nullptr;
-    if (subscription == nullptr) {
-      QUIC_DLOG(INFO) << "Received a JOINING_FETCH for request_id "
-                      << joining_request_id << " that does not exist";
-      return SendRequestError(RequestErrorCode::kInvalidJoiningRequestId,
-                              std::nullopt,
-                              "Joining Fetch for non-existent request");
-    }
-    if (!subscription->can_have_joining_fetch()) {
-      QUIC_DLOG(INFO) << "Received a JOINING_FETCH for joining_request_id "
-                      << joining_request_id << " that is not forwarding";
-      return absl::InvalidArgumentError(
-          "Joining Fetch for non-forwarding subscribe");
-    }
-    if (subscription->largest_object_known()) {
-      const std::optional<Location> largest_object =
-          subscription->parameters().largest_object;
-      if (!largest_object.has_value()) {
-        // Nothing to Fetch.
-        return SendRequestError(RequestErrorCode::kDoesNotExist, std::nullopt,
-                                "not found");
-      }
-      uint64_t start_group;
-      if (std::holds_alternative<JoiningFetchRelative>(message.fetch)) {
-        const JoiningFetchRelative& relative_fetch =
-            std::get<JoiningFetchRelative>(message.fetch);
-        start_group =
-            (relative_fetch.joining_start > largest_object->group)
-                ? 0
-                : (largest_object->group - relative_fetch.joining_start);
-      } else {
-        const JoiningFetchAbsolute& absolute_fetch =
-            std::get<JoiningFetchAbsolute>(message.fetch);
-        start_group = absolute_fetch.joining_start;
-        if (start_group > largest_object->group) {
-          return SendRequestError(RequestErrorCode::kInvalidRange, std::nullopt,
-                                  "invalid range");
-        }
-      }
-      fetch = subscription->publisher().StandaloneFetch(
-          Location{start_group, 0}, *largest_object, group_order,
-          std::move(response_callback));
-    } else {
-      // Subscription is in PENDING state.
-      if (std::holds_alternative<JoiningFetchRelative>(message.fetch)) {
-        fetch = subscription->publisher().RelativeFetch(
-            std::get<JoiningFetchRelative>(message.fetch).joining_start,
-            group_order, std::move(response_callback));
-      } else {
-        fetch = subscription->publisher().AbsoluteFetch(
-            std::get<JoiningFetchAbsolute>(message.fetch).joining_start,
-            group_order, std::move(response_callback));
-      }
-    }
+  const StandaloneFetch& standalone_fetch = message.fetch;
+  FullTrackName track_name = standalone_fetch.full_track_name;
+  if (track_name.DoesNotExist()) {
+    return SendRequestError(RequestErrorCode::kDoesNotExist,
+                            /*retry_interval=*/std::nullopt,
+                            "Reserved track name");
   }
+  std::shared_ptr<MoqtTrackPublisher> track_publisher =
+      application_->GetTrack(track_name);
+  if (track_publisher == nullptr) {
+    QUIC_DLOG(INFO) << "FETCH for " << track_name
+                    << " rejected by the application: not found";
+    return SendRequestError(RequestErrorCode::kDoesNotExist, std::nullopt,
+                            "not found");
+  }
+  QUIC_DLOG(INFO) << "Received a StandaloneFETCH for " << track_name;
+  fetch = track_publisher->StandaloneFetch(
+      standalone_fetch.start_location, standalone_fetch.end_location,
+      group_order, std::move(response_callback));
   if (fetch == nullptr || !fetch->GetStatus().ok()) {
     QUIC_DLOG(INFO) << "FETCH could not initialize the task";
     return absl::OkStatus();

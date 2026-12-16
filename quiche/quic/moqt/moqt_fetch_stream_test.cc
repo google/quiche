@@ -101,40 +101,13 @@ class MoqtFetchRequestStreamTest : public quiche::test::QuicheTest {
                 Writev(SerializedControlMessage(expected_fetch), _))
         .WillOnce(Return(absl::OkStatus()));
 
-    EXPECT_CALL(task_, set_task_destroyed_callback);
-    auto stream = std::make_unique<MoqtFetchRequestStream>(
-        &framer_, message_parser_, kRequestId, kTrackName, start, end,
-        parameters, &task_, session_error_callback_.AsStdFunction(),
-        response_callback_.AsStdFunction(), delete_callback_.AsStdFunction());
-    stream->BindStream(&mock_stream_);
-    return stream;
-  }
-
-  std::unique_ptr<MoqtFetchRequestStream> CreateAndBindJoiningStream(
-      uint64_t joining_request_id, uint64_t joining_start, bool relative,
-      const MessageParameters& parameters = MessageParameters()) {
-    MoqtFetch expected_fetch;
-    expected_fetch.request_id = kRequestId;
-    if (relative) {
-      expected_fetch.fetch =
-          JoiningFetchRelative(joining_request_id, joining_start);
-    } else {
-      expected_fetch.fetch =
-          JoiningFetchAbsolute(joining_request_id, joining_start);
-    }
-    expected_fetch.parameters = parameters;
-    EXPECT_CALL(mock_stream_,
-                Writev(SerializedControlMessage(expected_fetch), _))
-        .WillOnce(Return(absl::OkStatus()));
-
     EXPECT_CALL(task_, set_task_destroyed_callback)
         .WillOnce([&](TaskDestroyedCallback callback) {
           task_destroyed_callback_ = std::move(callback);
         });
     auto stream = std::make_unique<MoqtFetchRequestStream>(
-        &framer_, message_parser_, kRequestId, kTrackName, joining_request_id,
-        joining_start, relative, parameters, &task_,
-        session_error_callback_.AsStdFunction(),
+        &framer_, message_parser_, kRequestId, kTrackName, start, end,
+        parameters, &task_, session_error_callback_.AsStdFunction(),
         response_callback_.AsStdFunction(), delete_callback_.AsStdFunction());
     stream->BindStream(&mock_stream_);
     return stream;
@@ -166,24 +139,6 @@ TEST_F(MoqtFetchRequestStreamTest, OnStreamBoundStandalone) {
   EXPECT_TRUE(stream->is_fetch());
 }
 
-TEST_F(MoqtFetchRequestStreamTest, OnStreamBoundJoiningRelative) {
-  std::unique_ptr<MoqtFetchRequestStream> stream =
-      CreateAndBindJoiningStream(/*joining_request_id=*/10,
-                                 /*joining_start=*/2, /*relative=*/true);
-  EXPECT_EQ(stream->request_id(), kRequestId);
-  EXPECT_EQ(stream->full_track_name(), kTrackName);
-  EXPECT_TRUE(stream->is_fetch());
-}
-
-TEST_F(MoqtFetchRequestStreamTest, OnStreamBoundJoiningAbsolute) {
-  std::unique_ptr<MoqtFetchRequestStream> stream =
-      CreateAndBindJoiningStream(/*joining_request_id=*/10,
-                                 /*joining_start=*/5, /*relative=*/false);
-  EXPECT_EQ(stream->request_id(), kRequestId);
-  EXPECT_EQ(stream->full_track_name(), kTrackName);
-  EXPECT_TRUE(stream->is_fetch());
-}
-
 TEST_F(MoqtFetchRequestStreamTest, InWindowStandalone) {
   std::unique_ptr<MoqtFetchRequestStream> stream =
       CreateAndBindStandaloneStream(Location(1, 1), Location(3, 100));
@@ -193,43 +148,6 @@ TEST_F(MoqtFetchRequestStreamTest, InWindowStandalone) {
   EXPECT_TRUE(stream->InWindow(Location(3, 100)));
   EXPECT_FALSE(stream->InWindow(Location(3, 101)));
   EXPECT_FALSE(stream->InWindow(Location(4, 0)));
-}
-
-TEST_F(MoqtFetchRequestStreamTest, InWindowJoiningRelative) {
-  std::unique_ptr<MoqtFetchRequestStream> stream =
-      CreateAndBindJoiningStream(/*joining_request_id=*/10,
-                                 /*joining_start=*/2, /*relative=*/true);
-  // Before FETCH_OK, start is (0, 0), end is max.
-  EXPECT_TRUE(stream->InWindow(Location(0, 0)));
-  EXPECT_TRUE(stream->InWindow(Location(kMaxGroupId, kMaxObjectId)));
-
-  // Deliver FETCH_OK with end_location = (10, 50).
-  EXPECT_CALL(response_callback_, Call);
-  MoqtFetchOk ok_message;
-  ok_message.end_location = Location(10, 50);
-  ok_message.end_of_track = true;
-  QUICHE_EXPECT_OK(stream->OnControlMessage(ok_message));
-  // Window is now defined relative to end_location.
-  EXPECT_FALSE(stream->InWindow(Location(7, 99)));
-  EXPECT_TRUE(stream->InWindow(Location(8, 0)));
-  EXPECT_TRUE(stream->InWindow(Location(9, 10)));
-  EXPECT_TRUE(stream->InWindow(Location(10, 50)));
-  EXPECT_FALSE(stream->InWindow(Location(10, 51)));
-  EXPECT_FALSE(stream->InWindow(Location(11, 0)));
-}
-
-TEST_F(MoqtFetchRequestStreamTest, InWindowJoiningRelativeUnderflow) {
-  std::unique_ptr<MoqtFetchRequestStream> stream =
-      CreateAndBindJoiningStream(/*joining_request_id=*/10,
-                                 /*joining_start=*/10, /*relative=*/true);
-  // Deliver FETCH_OK with end_location = (1, 50).
-  EXPECT_CALL(response_callback_, Call);
-  MoqtFetchOk ok_message;
-  ok_message.end_location = Location(1, 50);
-  ok_message.end_of_track = false;
-  QUICHE_EXPECT_OK(stream->OnControlMessage(ok_message));
-  EXPECT_TRUE(stream->InWindow(Location(1, 50)));
-  EXPECT_FALSE(stream->InWindow(Location(1, 51)));
 }
 
 TEST_F(MoqtFetchRequestStreamTest, OnControlMessageFetchOk) {
@@ -464,17 +382,12 @@ class MoqtFetchResponseStreamTest : public quiche::test::QuicheTest {
     ON_CALL(validate_request_id_, Call).WillByDefault(Return(absl::OkStatus()));
   }
 
-  std::unique_ptr<MoqtFetchResponseStream> CreateAndBindStream(
-      bool has_subscription_callback = true) {
-    MoqtFetchResponseStream::GetSubscriptionCallback subscription_cb;
-    if (has_subscription_callback) {
-      subscription_cb = get_subscription_callback_.AsStdFunction();
-    }
+  std::unique_ptr<MoqtFetchResponseStream> CreateAndBindStream() {
     auto stream = std::make_unique<MoqtFetchResponseStream>(
         &framer_, message_parser_, &mock_publisher_,
         session_error_callback_.AsStdFunction(),
         validate_request_id_.AsStdFunction(),
-        open_stream_callback_.AsStdFunction(), std::move(subscription_cb));
+        open_stream_callback_.AsStdFunction());
     stream->BindStream(&mock_stream_);
     return stream;
   }
@@ -491,8 +404,6 @@ class MoqtFetchResponseStreamTest : public quiche::test::QuicheTest {
   StrictMock<
       testing::MockFunction<void(webtransport::StreamId, MoqtTrackPriority)>>
       open_stream_callback_;
-  StrictMock<testing::MockFunction<LivePublisher*(uint64_t)>>
-      get_subscription_callback_;
   MoqtTraceRecorder trace_recorder_;
 };
 
@@ -883,35 +794,6 @@ TEST_F(MoqtFetchResponseStreamTest, OnRawControlMessageUnexpectedType) {
   EXPECT_THAT(
       stream->OnRawControlMessage(GenericMessageToRawControlMessage(subscribe)),
       quiche::test::StatusIs(absl::StatusCode::kInvalidArgument));
-}
-
-TEST_F(MoqtFetchResponseStreamTest, ReceiveJoiningFetchWithoutCallback) {
-  std::unique_ptr<MoqtFetchResponseStream> stream =
-      CreateAndBindStream(/*has_subscription_callback=*/false);
-  MoqtRequestError expected_error = {RequestErrorCode::kInternalError,
-                                     std::nullopt, "Internal error"};
-  EXPECT_CALL(mock_stream_, Writev(SerializedControlMessage(expected_error), _))
-      .WillOnce(Return(absl::OkStatus()));
-
-  MoqtFetch fetch;
-  fetch.request_id = kRequestId;
-  fetch.fetch = JoiningFetchRelative(10, 1);
-  QUICHE_EXPECT_OK(stream->OnControlMessage(fetch));
-}
-
-TEST_F(MoqtFetchResponseStreamTest, ReceiveJoiningFetchSubscriptionNotFound) {
-  std::unique_ptr<MoqtFetchResponseStream> stream = CreateAndBindStream();
-  EXPECT_CALL(get_subscription_callback_, Call(10)).WillOnce(Return(nullptr));
-  MoqtRequestError expected_error = {RequestErrorCode::kInvalidJoiningRequestId,
-                                     std::nullopt,
-                                     "Joining Fetch for non-existent request"};
-  EXPECT_CALL(mock_stream_, Writev(SerializedControlMessage(expected_error), _))
-      .WillOnce(Return(absl::OkStatus()));
-
-  MoqtFetch fetch;
-  fetch.request_id = kRequestId;
-  fetch.fetch = JoiningFetchRelative(10, 1);
-  QUICHE_EXPECT_OK(stream->OnControlMessage(fetch));
 }
 
 TEST_F(MoqtFetchResponseStreamTest, DetachResetsDataStream) {

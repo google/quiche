@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <ios>
@@ -175,8 +176,42 @@ class MoqtIngestionHandler {
                                  "Namespace too long"});
         return;
       }
-      session_->RelativeJoiningFetch(*full_track_name, &it->second, 0,
-                                     MessageParameters());
+      // TODO(martinduke): Update this to use FILL_PARAMETERS.
+      session_->Subscribe(
+          *full_track_name, &it->second,
+          MessageParameters(moqt::LocationFilter::NextObjectFilter()));
+      std::unique_ptr<MoqtFetchTask> task = session_->Fetch(
+          *full_track_name,
+          [](std::variant<FetchOkData, MoqtRequestErrorInfo>) {},
+          Location(0, 0), kMaxGroupId, std::nullopt, MessageParameters());
+      if (task != nullptr) {
+        // Put FETCH objects into the SubscribeVisitor.
+        task->SetObjectAvailableCallback([visitor = &it->second,
+                                          name = *full_track_name,
+                                          task = task.get()]() {
+          do {
+            moqt::PublishedObject object;
+            moqt::MoqtFetchTask::GetNextObjectResult result =
+                task->GetNextObject(object);
+            if (result != moqt::MoqtFetchTask::GetNextObjectResult::kSuccess) {
+              break;
+            }
+            if (object.metadata.payload_length == 0) {
+              visitor->OnObjectFragment(name, object.metadata, "", 0);
+              continue;
+            }
+            // Note that this would break if deliver_partial_objects were
+            // true, but this code is temporary.
+            size_t offset = 0;
+            for (const auto& slice : object.payload) {
+              visitor->OnObjectFragment(name, object.metadata,
+                                        slice.AsStringView(), offset);
+              offset += slice.length();
+            }
+          } while (true);
+        });
+        fetch_tasks_[*full_track_name] = std::move(task);
+      }
     }
     std::move(callback)(MessageParameters());
   }
@@ -224,6 +259,9 @@ class MoqtIngestionHandler {
   MoqtSession* session_;  // Not owned.
   std::string output_root_;
   absl::node_hash_map<TrackNamespace, NamespaceHandler> subscribed_namespaces_;
+  // TODO(martinduke): Delete when FILL_PARAMETERS is implemented.
+  absl::node_hash_map<FullTrackName, std::unique_ptr<MoqtFetchTask>>
+      fetch_tasks_;
 };
 
 absl::StatusOr<MoqtConfigureSessionCallback> IncomingSessionHandler(

@@ -143,23 +143,6 @@ class MoqtSessionInterface {
       const FullTrackName& name, FetchResponseCallback callback, Location start,
       uint64_t end_group, std::optional<uint64_t> end_object,
       const MessageParameters& parameters) = 0;
-  // Sends both a SUBSCRIBE and a joining FETCH, beginning `num_previous_groups`
-  // groups before the current group. The Fetch will not be flow controlled,
-  // instead using |visitor| to deliver fetched objects when they arrive. Gaps
-  // in the FETCH will not be filled by with ObjectDoesNotExist. If the FETCH
-  // fails for any reason, the application will not receive a notification; it
-  // will just appear to be missing objects.
-  virtual bool RelativeJoiningFetch(const FullTrackName& name,
-                                    SubscribeVisitor* visitor,
-                                    uint64_t num_previous_groups,
-                                    const MessageParameters& parameters) = 0;
-  // Sends both a SUBSCRIBE and a joining FETCH, beginning `num_previous_groups`
-  // groups before the current group.  `callback` acts the same way as the
-  // callback for the regular Fetch() call.
-  virtual std::unique_ptr<MoqtFetchTask> RelativeJoiningFetch(
-      const FullTrackName& name, SubscribeVisitor* visitor,
-      FetchResponseCallback callback, uint64_t num_previous_groups,
-      const MessageParameters& parameters) = 0;
 
   // Send a PUBLISH_NAMESPACE message for |track_namespace|, and call
   // |response_callback| when the response arrives. Will fail

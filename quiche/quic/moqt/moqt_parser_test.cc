@@ -1612,8 +1612,7 @@ TEST_F(MoqtMessageSpecificTest, FetchWholeGroup) {
   ASSERT_TRUE(parsed.ok());
   ASSERT_EQ(parsed->size(), 1u);
   MoqtFetch parse_result = std::get<MoqtFetch>((*parsed)[0]);
-  auto standalone = std::get<StandaloneFetch>(parse_result.fetch);
-  EXPECT_EQ(standalone.end_location, Location(5, kMaxObjectId));
+  EXPECT_EQ(parse_result.fetch.end_location, Location(5, kMaxObjectId));
 }
 
 TEST_F(MoqtMessageSpecificTest, FetchInvalidRange) {
@@ -1704,26 +1703,6 @@ TEST_F(MoqtMessageSpecificTest, NamespaceTooLarge) {
   EXPECT_FALSE(parsed.ok());
   EXPECT_THAT(parsed.status().message(),
               HasSubstr("Invalid number of namespace elements"));
-}
-
-TEST_F(MoqtMessageSpecificTest, RelativeJoiningFetch) {
-  RelativeJoiningFetchMessage message;
-  absl::StatusOr<std::vector<AnyMoqtControlMessage>> parsed =
-      ParseAllMessages(message.PacketSample(), kDefaultMoqtVersion,
-                       /*uses_web_transport=*/false);
-  ASSERT_TRUE(parsed.ok());
-  ASSERT_EQ(parsed->size(), 1u);
-  EXPECT_TRUE(std::holds_alternative<MoqtFetch>((*parsed)[0]));
-}
-
-TEST_F(MoqtMessageSpecificTest, AbsoluteJoiningFetch) {
-  AbsoluteJoiningFetchMessage message;
-  absl::StatusOr<std::vector<AnyMoqtControlMessage>> parsed =
-      ParseAllMessages(message.PacketSample(), kDefaultMoqtVersion,
-                       /*uses_web_transport=*/false);
-  ASSERT_TRUE(parsed.ok());
-  ASSERT_EQ(parsed->size(), 1u);
-  EXPECT_TRUE(std::holds_alternative<MoqtFetch>((*parsed)[0]));
 }
 
 TEST_F(MoqtMessageSpecificTest, InvalidSubscribeNamespaceOption) {

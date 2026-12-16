@@ -187,27 +187,6 @@ std::unique_ptr<MoqtFetchTask> MoqtOutgoingQueue::StandaloneFetch(
   return std::make_unique<FetchTask>(this, std::move(objects));
 }
 
-std::unique_ptr<MoqtFetchTask> MoqtOutgoingQueue::RelativeFetch(
-    uint64_t /*group_diff*/, MoqtGroupOrder, FetchResponseCallback callback) {
-  QUICHE_BUG(MoqtOutgoingQueue_RelativeFetch)
-      << "Calling RelativeFetch() on an established subscription";
-  std::move(callback)(MoqtRequestErrorInfo(
-      RequestErrorCode::kNotSupported, std::nullopt,
-      "RelativeFetch called on an established subscription"));
-  return nullptr;
-}
-
-std::unique_ptr<MoqtFetchTask> MoqtOutgoingQueue::AbsoluteFetch(
-    uint64_t /*group*/, MoqtGroupOrder /*order*/,
-    FetchResponseCallback callback) {
-  QUICHE_BUG(MoqtOutgoingQueue_AbsoluteFetch)
-      << "Calling AbsoluteFetch() on an established subscription";
-  std::move(callback)(MoqtRequestErrorInfo(
-      RequestErrorCode::kNotSupported, std::nullopt,
-      "RelativeFetch called on an established subscription"));
-  return nullptr;
-}
-
 MoqtFetchTask::GetNextObjectResult MoqtOutgoingQueue::FetchTask::GetNextObject(
     PublishedObject& object) {
   if (!status_.ok()) {

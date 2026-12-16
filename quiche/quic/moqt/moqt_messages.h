@@ -443,8 +443,6 @@ struct QUICHE_EXPORT MoqtPublishSkipped {
 
 enum class QUICHE_EXPORT FetchType : uint64_t {
   kStandalone = 0x1,
-  kRelativeJoining = 0x2,
-  kAbsoluteJoining = 0x3,
 };
 
 struct StandaloneFetch {
@@ -456,38 +454,9 @@ struct StandaloneFetch {
   bool operator!=(const StandaloneFetch& other) const = default;
 };
 
-struct JoiningFetchRelative {
-  JoiningFetchRelative(uint64_t joining_request_id, uint64_t joining_start)
-      : joining_request_id(joining_request_id), joining_start(joining_start) {}
-  uint64_t joining_request_id;
-  uint64_t joining_start;
-  bool operator==(const JoiningFetchRelative& other) const {
-    return joining_request_id == other.joining_request_id &&
-           joining_start == other.joining_start;
-  }
-  bool operator!=(const JoiningFetchRelative& other) const {
-    return !(*this == other);
-  }
-};
-
-struct JoiningFetchAbsolute {
-  JoiningFetchAbsolute(uint64_t joining_request_id, uint64_t joining_start)
-      : joining_request_id(joining_request_id), joining_start(joining_start) {}
-  uint64_t joining_request_id;
-  uint64_t joining_start;
-  bool operator==(const JoiningFetchAbsolute& other) const {
-    return joining_request_id == other.joining_request_id &&
-           joining_start == other.joining_start;
-  }
-  bool operator!=(const JoiningFetchAbsolute& other) const {
-    return !(*this == other);
-  }
-};
-
 struct QUICHE_EXPORT MoqtFetch {
   uint64_t request_id;
-  std::variant<StandaloneFetch, JoiningFetchRelative, JoiningFetchAbsolute>
-      fetch;
+  StandaloneFetch fetch;
   MessageParameters parameters;
 };
 

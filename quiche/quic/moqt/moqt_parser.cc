@@ -1043,55 +1043,26 @@ absl::StatusOr<MoqtFetch> MoqtControlMessageParser::ProcessFetch(
       !reader.ReadMoqVarInt(&type)) {
     return absl::InvalidArgumentError("Message missing fields");
   }
-  switch (static_cast<FetchType>(type)) {
-    case FetchType::kAbsoluteJoining: {
-      uint64_t joining_request_id;
-      uint64_t joining_start;
-      if (!reader.ReadMoqVarInt(&joining_request_id) ||
-          !reader.ReadMoqVarInt(&joining_start)) {
-        return absl::InvalidArgumentError(
-            "Absolute joining parameters invalid");
-      }
-      fetch.fetch = JoiningFetchAbsolute{joining_request_id, joining_start};
-      break;
-    }
-    case FetchType::kRelativeJoining: {
-      uint64_t joining_request_id;
-      uint64_t joining_start;
-      if (!reader.ReadMoqVarInt(&joining_request_id) ||
-          !reader.ReadMoqVarInt(&joining_start)) {
-        return absl::InvalidArgumentError(
-            "Relative joining parameters invalid");
-      }
-      fetch.fetch = JoiningFetchRelative{joining_request_id, joining_start};
-      break;
-    }
-    case FetchType::kStandalone: {
-      fetch.fetch = StandaloneFetch();
-      StandaloneFetch& standalone_fetch =
-          std::get<StandaloneFetch>(fetch.fetch);
-      QUICHE_RETURN_IF_ERROR(
-          ReadFullTrackName(reader, standalone_fetch.full_track_name));
-      if (!reader.ReadMoqVarInt(&standalone_fetch.start_location.group) ||
-          !reader.ReadMoqVarInt(&standalone_fetch.start_location.object) ||
-          !reader.ReadMoqVarInt(&standalone_fetch.end_location.group) ||
-          !reader.ReadMoqVarInt(&standalone_fetch.end_location.object)) {
-        return absl::InvalidArgumentError(
-            "Standalone fetch parameters invalid");
-      }
-      if (standalone_fetch.end_location.object == 0) {
-        standalone_fetch.end_location.object = kMaxObjectId;
-      } else {
-        --standalone_fetch.end_location.object;
-      }
-      if (standalone_fetch.end_location < standalone_fetch.start_location) {
-        return absl::InvalidArgumentError(
-            "End object comes before start object in FETCH");
-      }
-      break;
-    }
-    default:
-      return absl::InvalidArgumentError("Invalid FETCH type");
+  if (static_cast<FetchType>(type) != FetchType::kStandalone) {
+    return absl::InvalidArgumentError("Invalid FETCH type");
+  }
+  StandaloneFetch& standalone_fetch = fetch.fetch;
+  QUICHE_RETURN_IF_ERROR(
+      ReadFullTrackName(reader, standalone_fetch.full_track_name));
+  if (!reader.ReadMoqVarInt(&standalone_fetch.start_location.group) ||
+      !reader.ReadMoqVarInt(&standalone_fetch.start_location.object) ||
+      !reader.ReadMoqVarInt(&standalone_fetch.end_location.group) ||
+      !reader.ReadMoqVarInt(&standalone_fetch.end_location.object)) {
+    return absl::InvalidArgumentError("Standalone fetch parameters invalid");
+  }
+  if (standalone_fetch.end_location.object == 0) {
+    standalone_fetch.end_location.object = kMaxObjectId;
+  } else {
+    --standalone_fetch.end_location.object;
+  }
+  if (standalone_fetch.end_location < standalone_fetch.start_location) {
+    return absl::InvalidArgumentError(
+        "End object comes before start object in FETCH");
   }
   QUICHE_ASSIGN_OR_RETURN(fetch.parameters, ParseMessageParameters(reader));
   if (!ParametersAllowedByMessage(fetch.parameters, MoqtMessageType::kFetch)) {

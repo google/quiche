@@ -731,81 +731,6 @@ std::unique_ptr<MoqtFetchTask> MoqtSession::Fetch(
   return task;
 }
 
-bool MoqtSession::RelativeJoiningFetch(const FullTrackName& name,
-                                       SubscribeVisitor* visitor,
-                                       uint64_t num_previous_groups,
-                                       const MessageParameters& parameters) {
-  QUICHE_DCHECK(name.IsValid());
-  if (name.DoesNotExist()) {
-    QUIC_DLOG(INFO) << ENDPOINT << "Tried to fetch a reserved track name";
-    return false;
-  }
-  std::unique_ptr<MoqtFetchTask> fetch_task = RelativeJoiningFetch(
-      name, visitor, [](std::variant<FetchOkData, MoqtRequestErrorInfo>) {},
-      num_previous_groups, parameters);
-  if (fetch_task == nullptr) {
-    return false;
-  }
-  LiveSubscriber* subscribe = SubscribeByName(name);
-  if (subscribe == nullptr || subscribe->is_fetch()) {
-    // fetch_task will be released on exit.
-    return false;
-  }
-  subscribe->OnJoiningFetchReady(std::move(fetch_task));
-  return true;
-}
-
-std::unique_ptr<MoqtFetchTask> MoqtSession::RelativeJoiningFetch(
-    const FullTrackName& name, SubscribeVisitor* visitor,
-    FetchResponseCallback callback, uint64_t num_previous_groups,
-    const MessageParameters& parameters) {
-  QUICHE_DCHECK(name.IsValid());
-  MessageParameters subscribe_parameters = parameters;
-  subscribe_parameters.location_filter = LocationFilter::NextObjectFilter();
-  uint64_t subscribe_request_id = next_request_id_;
-  if (!Subscribe(name, visitor, subscribe_parameters)) {
-    return nullptr;
-  }
-  webtransport::Stream* stream = session_->OpenOutgoingBidirectionalStream();
-  if (stream == nullptr) {
-    // TODO(martinduke): This is a spot where the bool return value is not all
-    // that helpful, but the problem will go away when the whole transaction
-    // occurs on one stream.
-    QUIC_DLOG(INFO) << ENDPOINT
-                    << "Tried to send JOINING FETCH but no more "
-                       "streams";
-    return nullptr;
-  }
-  QUIC_DLOG(INFO) << ENDPOINT << "Sent Joining FETCH message for " << name;
-  MessageParameters fetch_parameters = parameters;
-  SanitizeParameters(fetch_parameters, MoqtMessageType::kFetch);
-  uint64_t request_id = NextRequestId();
-  auto task = std::make_unique<UpstreamFetchTask>();
-  auto fetch = std::make_unique<MoqtFetchRequestStream>(
-      &framer_, ControlMessageParser(), request_id, name, subscribe_request_id,
-      num_previous_groups, /*relative=*/true, fetch_parameters, task.get(),
-      [weak_session = GetWeakPtr()](MoqtError code, absl::string_view reason) {
-        MoqtSession* session = MoqtSessionFromWeakPtr(weak_session);
-        if (session == nullptr) {
-          return;
-        }
-        session->Error(code, reason);
-      },
-      std::move(callback),
-      [weak_session = GetWeakPtr()](uint64_t request_id) {
-        MoqtSession* session = MoqtSessionFromWeakPtr(weak_session);
-        if (session == nullptr) {
-          return;
-        }
-        session->fetch_by_id_.erase(request_id);
-      });
-  MoqtFetchRequestStream* fetch_visitor = fetch.get();
-  fetch_by_id_.emplace(request_id, fetch_visitor);
-  stream->SetVisitor(std::move(fetch));
-  fetch_visitor->BindStream(stream);
-  return task;
-}
-
 void MoqtSession::GoAway(absl::string_view new_session_uri) {
   if (sent_goaway_) {
     QUIC_DLOG(INFO) << ENDPOINT << "Tried to send multiple GOAWAY";
@@ -1289,19 +1214,6 @@ void MoqtSession::UnknownBidiStream::OnCanRead() {
             response_stream->OnDataStreamOpen(
                 session->session_->OpenOutgoingUnidirectionalStream(),
                 &session->trace_recorder());
-          },
-          // GetSubscriptionCallback
-          [weakptr =
-               session_->GetWeakPtr()](uint64_t request_id) -> LivePublisher* {
-            MoqtSession* session = MoqtSessionFromWeakPtr(weakptr);
-            if (session == nullptr) {
-              return nullptr;
-            }
-            auto it = session->published_subscriptions_.find(request_id);
-            if (it == session->published_subscriptions_.end()) {
-              return nullptr;
-            }
-            return it->second;
           });
       fetch_stream->BindStream(std::move(parser_));
       MoqtFetchResponseStream* temp_stream = fetch_stream.get();

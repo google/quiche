@@ -328,8 +328,38 @@ void MoqtSimulator::Run() {
           parameters_.delivery_timeout;
     }
   }
-  server_session()->RelativeJoiningFetch(TrackName(), &receiver_, 0,
-                                         subscription_parameters);
+  // TODO: All of this code will be replaced with FillParameters (returning
+  // objects via SubscribeVisitor) once this is implemented. Therefore there is
+  // little effort towards improving and optimizing this code.
+  subscription_parameters.location_filter = LocationFilter::NextObjectFilter();
+  server_session()->Subscribe(TrackName(), &receiver_, subscription_parameters);
+  std::unique_ptr<MoqtFetchTask> fetch = server_session()->Fetch(
+      TrackName(), [](std::variant<FetchOkData, MoqtRequestErrorInfo>) {},
+      Location(0, 0), kMaxGroupId, std::nullopt, MessageParameters());
+  if (fetch == nullptr) {
+    std::cout << "Fetch rejected locally due to invalid arguments."
+              << std::endl;
+    return;
+  }
+  fetch->SetObjectAvailableCallback([this, &fetch]() {
+    while (true) {
+      PublishedObject object;
+      if (fetch->GetNextObject(object) != MoqtFetchTask::kSuccess) {
+        break;
+      }
+      if (object.payload.empty()) {
+        continue;
+      }
+      if (object.payload[0].length() < object.metadata.payload_length) {
+        // The simulator expects the session to be configured to only deliver
+        // full objects.
+        QUICHE_LOG(DFATAL) << "Partial receiving of objects wasn't enabled";
+        continue;
+      }
+      receiver_.OnFullObject(object.metadata.location,
+                             object.payload[0].AsStringView());
+    }
+  });
   simulator_.RunFor(parameters_.duration);
 
   // At the end, we wait for eight RTTs until the connection settles down.

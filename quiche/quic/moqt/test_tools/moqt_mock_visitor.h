@@ -102,10 +102,6 @@ class MockTrackPublisher : public MoqtTrackPublisher {
   MOCK_METHOD(std::unique_ptr<MoqtFetchTask>, StandaloneFetch,
               (Location, Location, MoqtGroupOrder, FetchResponseCallback),
               (override));
-  MOCK_METHOD(std::unique_ptr<MoqtFetchTask>, RelativeFetch,
-              (uint64_t, MoqtGroupOrder, FetchResponseCallback), (override));
-  MOCK_METHOD(std::unique_ptr<MoqtFetchTask>, AbsoluteFetch,
-              (uint64_t, MoqtGroupOrder, FetchResponseCallback), (override));
 
  private:
   FullTrackName track_name_;
@@ -150,24 +146,6 @@ class TestTrackPublisher : public MoqtTrackPublisher {
   // TODO(martinduke): Support Fetch
   std::unique_ptr<MoqtFetchTask> StandaloneFetch(
       Location start, Location end, MoqtGroupOrder group_order,
-      FetchResponseCallback callback) override {
-    std::move(callback)(MoqtRequestErrorInfo{
-        .error_code = RequestErrorCode::kDoesNotExist,
-        .reason_phrase = "Fetch not implemented",
-    });
-    return nullptr;
-  }
-  std::unique_ptr<MoqtFetchTask> RelativeFetch(
-      uint64_t offset, MoqtGroupOrder group_order,
-      FetchResponseCallback callback) override {
-    std::move(callback)(MoqtRequestErrorInfo{
-        .error_code = RequestErrorCode::kDoesNotExist,
-        .reason_phrase = "Fetch not implemented",
-    });
-    return nullptr;
-  }
-  std::unique_ptr<MoqtFetchTask> AbsoluteFetch(
-      uint64_t offset, MoqtGroupOrder group_order,
       FetchResponseCallback callback) override {
     std::move(callback)(MoqtRequestErrorInfo{
         .error_code = RequestErrorCode::kDoesNotExist,

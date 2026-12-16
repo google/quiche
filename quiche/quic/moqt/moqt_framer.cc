@@ -871,45 +871,22 @@ quiche::QuicheBuffer MoqtFramer::SerializeSubscribeTracks(
 }
 
 quiche::QuicheBuffer MoqtFramer::SerializeFetch(const MoqtFetch& message) {
-  if (std::holds_alternative<StandaloneFetch>(message.fetch)) {
-    const StandaloneFetch& standalone_fetch =
-        std::get<StandaloneFetch>(message.fetch);
-    if (standalone_fetch.end_location < standalone_fetch.start_location) {
-      QUICHE_BUG(MoqtFramer_invalid_fetch) << "Invalid FETCH object range";
-      return quiche::QuicheBuffer();
-    }
-  }
-  if (std::holds_alternative<StandaloneFetch>(message.fetch)) {
-    const StandaloneFetch& standalone_fetch =
-        std::get<StandaloneFetch>(message.fetch);
-    return SerializeControlMessage(
-        MoqtMessageType::kFetch, WireMoqVarInt(message.request_id),
-        WireMoqVarInt(FetchType::kStandalone),
-        WireFullTrackName(standalone_fetch.full_track_name),
-        WireMoqVarInt(standalone_fetch.start_location.group),
-        WireMoqVarInt(standalone_fetch.start_location.object),
-        WireMoqVarInt(standalone_fetch.end_location.group),
-        WireMoqVarInt(standalone_fetch.end_location.object == kMaxObjectId
-                          ? 0
-                          : standalone_fetch.end_location.object + 1),
-        WireMessageParameters(message.parameters));
-  }
-  uint64_t request_id, joining_start;
-  if (std::holds_alternative<JoiningFetchRelative>(message.fetch)) {
-    const JoiningFetchRelative& joining_fetch =
-        std::get<JoiningFetchRelative>(message.fetch);
-    request_id = joining_fetch.joining_request_id;
-    joining_start = joining_fetch.joining_start;
-  } else {
-    const JoiningFetchAbsolute& joining_fetch =
-        std::get<JoiningFetchAbsolute>(message.fetch);
-    request_id = joining_fetch.joining_request_id;
-    joining_start = joining_fetch.joining_start;
+  const StandaloneFetch& standalone_fetch = message.fetch;
+  if (standalone_fetch.end_location < standalone_fetch.start_location) {
+    QUICHE_BUG(MoqtFramer_invalid_fetch) << "Invalid FETCH object range";
+    return quiche::QuicheBuffer();
   }
   return SerializeControlMessage(
       MoqtMessageType::kFetch, WireMoqVarInt(message.request_id),
-      WireMoqVarInt(message.fetch.index() + 1), WireMoqVarInt(request_id),
-      WireMoqVarInt(joining_start), WireMessageParameters(message.parameters));
+      WireMoqVarInt(FetchType::kStandalone),
+      WireFullTrackName(standalone_fetch.full_track_name),
+      WireMoqVarInt(standalone_fetch.start_location.group),
+      WireMoqVarInt(standalone_fetch.start_location.object),
+      WireMoqVarInt(standalone_fetch.end_location.group),
+      WireMoqVarInt(standalone_fetch.end_location.object == kMaxObjectId
+                        ? 0
+                        : standalone_fetch.end_location.object + 1),
+      WireMessageParameters(message.parameters));
 }
 
 quiche::QuicheBuffer MoqtFramer::SerializeFetchOk(const MoqtFetchOk& message) {

@@ -121,22 +121,6 @@ class MoqtRelayTrackPublisher : public MoqtTrackPublisher,
                              "StandaloneFetch not implemented"));
     return nullptr;
   }
-  std::unique_ptr<MoqtFetchTask> RelativeFetch(
-      uint64_t /*group_diff*/, MoqtGroupOrder,
-      FetchResponseCallback callback) override {
-    std::move(callback)(MoqtRequestErrorInfo(RequestErrorCode::kNotSupported,
-                                             std::nullopt,
-                                             "RelativeFetch not implemented"));
-    return nullptr;
-  }
-  std::unique_ptr<MoqtFetchTask> AbsoluteFetch(
-      uint64_t /*group*/, MoqtGroupOrder,
-      FetchResponseCallback callback) override {
-    std::move(callback)(MoqtRequestErrorInfo(RequestErrorCode::kNotSupported,
-                                             std::nullopt,
-                                             "AbsoluteFetch not implemented"));
-    return nullptr;
-  }
 
   // MoqtPublishingMonitorInterface implementation.
   //

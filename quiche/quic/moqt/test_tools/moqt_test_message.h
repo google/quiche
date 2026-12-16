@@ -1384,8 +1384,8 @@ class QUICHE_NO_EXPORT FetchMessage : public TestMessageBase {
     // Avoid varint nonsense.
     QUICHE_CHECK(group < 64);
     QUICHE_CHECK(!object.has_value() || *object < 64);
-    std::get<StandaloneFetch>(fetch_.fetch).end_location.group = group;
-    std::get<StandaloneFetch>(fetch_.fetch).end_location.object =
+    fetch_.fetch.end_location.group = group;
+    fetch_.fetch.end_location.object =
         object.has_value() ? *object : kMaxObjectId;
     raw_packet_[16] = group;
     raw_packet_[17] = object.has_value() ? (*object + 1) : 0;
@@ -1420,122 +1420,6 @@ class QUICHE_NO_EXPORT FetchMessage : public TestMessageBase {
           /*start_location=*/Location{1, 2},
           /*end_location=*/Location{5, 6},
       },
-      MessageParameters(),  // set in constructor.
-  };
-};
-
-// This is not used in the parameterized Parser and Framer tests, because it
-// does not have its own MoqtMessageType.
-class QUICHE_NO_EXPORT RelativeJoiningFetchMessage : public TestMessageBase {
- public:
-  RelativeJoiningFetchMessage() : TestMessageBase() {
-    SetWireImage(raw_packet_, sizeof(raw_packet_));
-    fetch_.parameters.authorization_tokens.push_back(
-        AuthToken(AuthTokenType::kOutOfBand, "baz"));
-    fetch_.parameters.group_order = MoqtGroupOrder::kAscending;
-    fetch_.parameters.subscriber_priority = 2;
-  }
-  bool EqualFieldValues(const MessageStructuredData& values) const override {
-    auto cast = std::get<MoqtFetch>(values);
-    if (cast.request_id != fetch_.request_id) {
-      QUIC_LOG(INFO) << "FETCH request_id mismatch";
-      return false;
-    }
-    if (cast.fetch != fetch_.fetch) {
-      QUIC_LOG(INFO) << "FETCH mismatch";
-      return false;
-    }
-    if (cast.parameters != fetch_.parameters) {
-      QUIC_LOG(INFO) << "FETCH parameters mismatch";
-      return false;
-    }
-    return true;
-  }
-
-  void ExpandVarints() override { ExpandVarintsImpl("vvvvvvv-----v-v-"); }
-
-  MessageStructuredData structured_data() const override {
-    return TestMessageBase::MessageStructuredData(fetch_);
-  }
-
-  void SetGroupOrder(uint8_t group_order) {
-    raw_packet_[18] = static_cast<uint8_t>(group_order);
-    SetWireImage(raw_packet_, sizeof(raw_packet_));
-  }
-
- private:
-  uint8_t raw_packet_[19] = {
-      0x16, 0x00, 0x10,
-      0x01,        // request_id = 1
-      0x02,        // type = kRelativeJoining
-      0x02, 0x02,  // joining_request_id = 2, 2 groups
-      0x03,        // 3 parameters
-      0x03, 0x05, 0x03, 0x00, 0x62, 0x61, 0x7a,  // token = "baz"
-      0x1d, 0x02,                                // priority = kHigh
-      0x02, 0x01,                                // group_order = kAscending
-  };
-
-  MoqtFetch fetch_ = {
-      /*request_id =*/1,
-      JoiningFetchRelative{2, 2},
-      MessageParameters(),  // set in constructor.
-  };
-};
-
-// This is not used in the parameterized Parser and Framer tests, because it
-// does not have its own MoqtMessageType.
-class QUICHE_NO_EXPORT AbsoluteJoiningFetchMessage : public TestMessageBase {
- public:
-  AbsoluteJoiningFetchMessage() : TestMessageBase() {
-    SetWireImage(raw_packet_, sizeof(raw_packet_));
-    fetch_.parameters.authorization_tokens.push_back(
-        AuthToken(AuthTokenType::kOutOfBand, "baz"));
-    fetch_.parameters.group_order = MoqtGroupOrder::kAscending;
-    fetch_.parameters.subscriber_priority = 2;
-  }
-  bool EqualFieldValues(const MessageStructuredData& values) const override {
-    auto cast = std::get<MoqtFetch>(values);
-    if (cast.request_id != fetch_.request_id) {
-      QUIC_LOG(INFO) << "FETCH request_id mismatch";
-      return false;
-    }
-    if (cast.fetch != fetch_.fetch) {
-      QUIC_LOG(INFO) << "FETCH mismatch";
-      return false;
-    }
-    if (cast.parameters != fetch_.parameters) {
-      QUIC_LOG(INFO) << "FETCH parameters mismatch";
-      return false;
-    }
-    return true;
-  }
-
-  void ExpandVarints() override { ExpandVarintsImpl("vvvvvvv-----v-v-"); }
-
-  MessageStructuredData structured_data() const override {
-    return TestMessageBase::MessageStructuredData(fetch_);
-  }
-
-  void SetGroupOrder(uint8_t group_order) {
-    raw_packet_[5] = static_cast<uint8_t>(group_order);
-    SetWireImage(raw_packet_, sizeof(raw_packet_));
-  }
-
- private:
-  uint8_t raw_packet_[19] = {
-      0x16, 0x00, 0x10,
-      0x01,        // request_id = 1
-      0x03,        // type = kAbsoluteJoining
-      0x02, 0x02,  // joining_request_id = 2, group_id = 2
-      0x03,        // 3 parameters
-      0x03, 0x05, 0x03, 0x00, 0x62, 0x61, 0x7a,  // token = "baz"
-      0x1d, 0x02,                                // priority = kHigh
-      0x02, 0x01,                                // group_order = kAscending
-  };
-
-  MoqtFetch fetch_ = {
-      /*request_id=*/1,
-      JoiningFetchAbsolute{2, 2},
       MessageParameters(),  // set in constructor.
   };
 };

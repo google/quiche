@@ -92,16 +92,6 @@ class MockMoqtSession : public MoqtSessionInterface {
                std::optional<uint64_t> end_object,
                const MessageParameters& parameters),
               (override));
-  MOCK_METHOD(bool, RelativeJoiningFetch,
-              (const FullTrackName& name, SubscribeVisitor* visitor,
-               uint64_t num_previous_groups,
-               const MessageParameters& parameters),
-              (override));
-  MOCK_METHOD(std::unique_ptr<MoqtFetchTask>, RelativeJoiningFetch,
-              (const FullTrackName& name, SubscribeVisitor* visitor,
-               FetchResponseCallback callback, uint64_t num_previous_groups,
-               const MessageParameters& parameters),
-              (override));
   MOCK_METHOD(bool, PublishNamespace,
               (const TrackNamespace& track_namespace,
                const MessageParameters& parameters,

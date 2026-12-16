@@ -115,14 +115,6 @@ class QUICHE_EXPORT MoqtSession : public MoqtSessionInterface,
       const FullTrackName& name, FetchResponseCallback callback, Location start,
       uint64_t end_group, std::optional<uint64_t> end_object,
       const MessageParameters& parameters) override;
-  bool RelativeJoiningFetch(const FullTrackName& name,
-                            SubscribeVisitor* visitor,
-                            uint64_t num_previous_groups,
-                            const MessageParameters& parameters) override;
-  std::unique_ptr<MoqtFetchTask> RelativeJoiningFetch(
-      const FullTrackName& name, SubscribeVisitor* visitor,
-      FetchResponseCallback callback, uint64_t num_previous_groups,
-      const MessageParameters& parameters) override;
   bool PublishNamespace(
       const TrackNamespace& track_namespace,
       const MessageParameters& parameters,

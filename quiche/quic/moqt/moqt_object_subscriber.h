@@ -139,6 +139,8 @@ class LiveSubscriber : public ObjectSubscriber {
   // be delivered via LiveSubscriber::Visitor::OnObjectFragment(). When
   // this occurs, the session passes the FetchTask here to handle incoming
   // FETCH objects to pipe directly into the visitor.
+  // TODO(martinduke): Temporarily unused, awaiting FILL_PARAMETERS
+  // implementation.
   void OnJoiningFetchReady(std::unique_ptr<MoqtFetchTask> fetch_task);
 
   bool is_fetch() const override { return false; }

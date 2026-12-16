@@ -375,24 +375,6 @@ TEST(MoqtOutgoingQueue, StandaloneFetch) {
               IsOkAndHolds(ElementsAre("f", "g")));
 }
 
-TEST(MoqtOutgoingQueue, RelativeJoiningFetch) {
-  TestMoqtOutgoingQueue queue;
-  EXPECT_QUICHE_BUG(
-      queue.RelativeFetch(
-          1, MoqtGroupOrder::kAscending,
-          [](std::variant<FetchOkData, MoqtRequestErrorInfo>) {}),
-      "Calling RelativeFetch\\(\\) on an established subscription");
-}
-
-TEST(MoqtOutgoingQueue, AbsoluteJoiningFetch) {
-  TestMoqtOutgoingQueue queue;
-  EXPECT_QUICHE_BUG(
-      queue.AbsoluteFetch(
-          1, MoqtGroupOrder::kAscending,
-          [](std::variant<FetchOkData, MoqtRequestErrorInfo>) {}),
-      "Calling AbsoluteFetch\\(\\) on an established subscription");
-}
-
 TEST(MoqtOutgoingQueue, ObjectsGoneWhileFetching) {
   TestMoqtOutgoingQueue queue;
   queue.AddObject(quiche::QuicheMemSlice::Copy("a"), true);
