@@ -9,7 +9,6 @@
 
 #include <cstddef>
 #include <cstring>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -651,7 +650,7 @@ class QUICHE_EXPORT BalsaHeaders : public HeaderApi {
 
   // Removes all headers that satisfy the predicate.
   void RemoveHeadersIf(
-      std::function<bool(const absl::string_view, const absl::string_view)>
+      quiche::UnretainedCallback<bool(absl::string_view, absl::string_view)>
           predicate);
 
   // Returns true if we have at least one header with given prefix

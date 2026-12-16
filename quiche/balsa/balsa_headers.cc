@@ -8,7 +8,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +24,7 @@
 #include "quiche/common/platform/api/quiche_flags.h"
 #include "quiche/common/platform/api/quiche_header_policy.h"
 #include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/quiche_callbacks.h"
 #include "quiche/common/quiche_feature_flags_list.h"
 
 namespace {
@@ -656,7 +656,7 @@ void BalsaHeaders::RemoveAllHeadersWithPrefix(absl::string_view prefix) {
 }
 
 void BalsaHeaders::RemoveHeadersIf(
-    std::function<bool(const absl::string_view, const absl::string_view)>
+    quiche::UnretainedCallback<bool(absl::string_view, absl::string_view)>
         predicate) {
   for (HeaderLines::size_type i = 0; i < header_lines_.size(); ++i) {
     if (header_lines_[i].skip) {
