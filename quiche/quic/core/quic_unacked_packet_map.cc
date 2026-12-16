@@ -155,8 +155,7 @@ const QuicTransmissionInfo& QuicUnackedPacketMap::AddDispatcherSentPacket(
       << ", packet_number: " << packet_number;
   QUICHE_DCHECK_GE(packet_number, least_unacked_ + unacked_packets_.size());
   while (least_unacked_ + unacked_packets_.size() < packet_number) {
-    unacked_packets_.push_back(QuicTransmissionInfo());
-    unacked_packets_.back().state = NEVER_SENT;
+    unacked_packets_.emplace_back().state = NEVER_SENT;
   }
 
   QuicTransmissionInfo& info =
@@ -186,14 +185,13 @@ void QuicUnackedPacketMap::AddSentPacket(SerializedPacket* mutable_packet,
       << ", packet_number: " << packet_number;
   QUICHE_DCHECK_GE(packet_number, least_unacked_ + unacked_packets_.size());
   while (least_unacked_ + unacked_packets_.size() < packet_number) {
-    unacked_packets_.push_back(QuicTransmissionInfo());
-    unacked_packets_.back().state = NEVER_SENT;
+    unacked_packets_.emplace_back().state = NEVER_SENT;
   }
 
   const bool has_crypto_handshake = packet.has_crypto_handshake == IS_HANDSHAKE;
-  QuicTransmissionInfo info(packet.encryption_level, transmission_type,
-                            sent_time, bytes_sent, has_crypto_handshake,
-                            packet.has_ack_frequency, ecn_codepoint);
+  QuicTransmissionInfo& info = unacked_packets_.emplace_back(
+      packet.encryption_level, transmission_type, sent_time, bytes_sent,
+      has_crypto_handshake, packet.has_ack_frequency, ecn_codepoint);
   info.largest_acked = packet.largest_acked;
   largest_sent_largest_acked_.UpdateMax(packet.largest_acked);
 
@@ -220,15 +218,12 @@ void QuicUnackedPacketMap::AddSentPacket(SerializedPacket* mutable_packet,
     last_inflight_packet_sent_time_ = sent_time;
     last_inflight_packets_sent_time_[packet_number_space] = sent_time;
   }
-  unacked_packets_.push_back(std::move(info));
-  // Swap the retransmittable frames to avoid allocations.
-  // TODO(ianswett): Could use emplace_back when Chromium can.
   if (has_crypto_handshake) {
     last_crypto_packet_sent_time_ = sent_time;
   }
 
-  mutable_packet->retransmittable_frames.swap(
-      unacked_packets_.back().retransmittable_frames);
+  // Swap the retransmittable frames to avoid allocations.
+  mutable_packet->retransmittable_frames.swap(info.retransmittable_frames);
 }
 
 void QuicUnackedPacketMap::RemoveObsoletePackets() {
@@ -267,7 +262,7 @@ bool QuicUnackedPacketMap::HasRetransmittableFrames(
 void QuicUnackedPacketMap::RemoveRetransmittability(
     QuicTransmissionInfo* info) {
   DeleteFrames(&info->retransmittable_frames);
-  info->first_sent_after_loss.Clear();
+  info->ClearFirstSentAfterLoss();
 }
 
 void QuicUnackedPacketMap::RemoveRetransmittability(
@@ -307,18 +302,18 @@ bool QuicUnackedPacketMap::IsPacketUsefulForCongestionControl(
 }
 
 bool QuicUnackedPacketMap::IsPacketUsefulForRetransmittableData(
-    const QuicTransmissionInfo& info) const {
+    QuicPacketNumber packet_number, const QuicTransmissionInfo& info) const {
   // Wait for 1 RTT before giving up on the lost packet.
-  return info.first_sent_after_loss.IsInitialized() &&
+  return info.HasFirstSentAfterLoss() &&
          (!largest_acked_.IsInitialized() ||
-          info.first_sent_after_loss > largest_acked_);
+          info.GetFirstSentAfterLoss(packet_number) > largest_acked_);
 }
 
 bool QuicUnackedPacketMap::IsPacketUseless(
     QuicPacketNumber packet_number, const QuicTransmissionInfo& info) const {
   return !IsPacketUsefulForMeasuringRtt(packet_number, info) &&
          !IsPacketUsefulForCongestionControl(info) &&
-         !IsPacketUsefulForRetransmittableData(info);
+         !IsPacketUsefulForRetransmittableData(packet_number, info);
 }
 
 bool QuicUnackedPacketMap::IsUnacked(QuicPacketNumber packet_number) const {

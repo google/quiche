@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "absl/base/macros.h"
@@ -17,6 +18,7 @@
 #include "quiche/quic/core/quic_packet_number.h"
 #include "quiche/quic/core/quic_transmission_info.h"
 #include "quiche/quic/core/quic_utils.h"
+#include "quiche/quic/platform/api/quic_expect_bug.h"
 #include "quiche/quic/platform/api/quic_test.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 #include "quiche/quic/test_tools/quic_unacked_packet_map_peer.h"
@@ -173,7 +175,8 @@ class QuicUnackedPacketMapTest : public QuicTestWithParam<Perspective> {
     UpdatePacketState(
         old_packet_number,
         QuicUtils::RetransmissionTypeToPacketState(transmission_type));
-    info->first_sent_after_loss = QuicPacketNumber(new_packet_number);
+    info->SetFirstSentAfterLoss(QuicPacketNumber(old_packet_number),
+                                QuicPacketNumber(new_packet_number));
     SerializedPacket packet(
         CreateRetransmittablePacketForStream(new_packet_number, stream_id));
     unacked_packets_.AddSentPacket(&packet, transmission_type, now_, true, true,
@@ -832,6 +835,120 @@ TEST_P(QuicUnackedPacketMapTest, EcnInfoStored) {
   EXPECT_EQ(
       unacked_packets_.GetTransmissionInfo(QuicPacketNumber(3)).ecn_codepoint,
       ECN_ECT1);
+}
+
+TEST(QuicTransmissionInfoTest, PackedBitfieldsPreserveAllEnumValues) {
+  QuicTransmissionInfo info;
+  for (int level = ENCRYPTION_INITIAL; level <= NUM_ENCRYPTION_LEVELS;
+       ++level) {
+    info.encryption_level = static_cast<EncryptionLevel>(level);
+    EXPECT_EQ(info.encryption_level, static_cast<EncryptionLevel>(level));
+  }
+  for (int type = FIRST_TRANSMISSION_TYPE; type <= LAST_TRANSMISSION_TYPE;
+       ++type) {
+    info.transmission_type = static_cast<TransmissionType>(type);
+    EXPECT_EQ(info.transmission_type, static_cast<TransmissionType>(type));
+  }
+  for (int state = FIRST_PACKET_STATE; state <= LAST_PACKET_STATE; ++state) {
+    info.state = static_cast<SentPacketState>(state);
+    EXPECT_EQ(info.state, static_cast<SentPacketState>(state));
+  }
+  for (QuicEcnCodepoint ecn : {ECN_NOT_ECT, ECN_ECT1, ECN_ECT0, ECN_CE}) {
+    info.ecn_codepoint = ecn;
+    EXPECT_EQ(info.ecn_codepoint, ecn);
+  }
+  info.in_flight = true;
+  info.has_crypto_handshake = true;
+  info.has_ack_frequency = true;
+  EXPECT_TRUE(info.in_flight);
+  EXPECT_TRUE(info.has_crypto_handshake);
+  EXPECT_TRUE(info.has_ack_frequency);
+}
+
+TEST(QuicTransmissionInfoTest, FirstSentAfterLossRoundTripAndBounds) {
+  QuicTransmissionInfo info;
+  EXPECT_FALSE(info.HasFirstSentAfterLoss());
+  EXPECT_FALSE(
+      info.GetFirstSentAfterLoss(QuicPacketNumber(10)).IsInitialized());
+
+  info.SetFirstSentAfterLoss(QuicPacketNumber(10), QuicPacketNumber(42));
+  EXPECT_TRUE(info.HasFirstSentAfterLoss());
+  EXPECT_EQ(info.GetFirstSentAfterLoss(QuicPacketNumber(10)),
+            QuicPacketNumber(42));
+
+  // ClearFirstSentAfterLoss resets the offset.
+  info.ClearFirstSentAfterLoss();
+  EXPECT_FALSE(info.HasFirstSentAfterLoss());
+
+  // Large 64-bit packet numbers with a valid relative offset round-trip.
+  const QuicPacketNumber base_pn(uint64_t{1} << 40);
+  const QuicPacketNumber after_loss_pn =
+      base_pn + QuicTransmissionInfo::kMaxFirstSentAfterLossOffset;
+  info.SetFirstSentAfterLoss(base_pn, after_loss_pn);
+  EXPECT_EQ(info.GetFirstSentAfterLoss(base_pn), after_loss_pn);
+
+  // Uninitialized first_sent_after_loss triggers QUIC_BUG and clears the
+  // offset.
+  EXPECT_QUIC_BUG(
+      {
+        QuicTransmissionInfo invalid_info;
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(10),
+                                           QuicPacketNumber(42));
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(10),
+                                           QuicPacketNumber());
+        EXPECT_FALSE(invalid_info.HasFirstSentAfterLoss());
+      },
+      "Invalid first_sent_after_loss");
+
+  // Uninitialized packet_number triggers QUIC_BUG and clears the offset.
+  EXPECT_QUIC_BUG(
+      {
+        QuicTransmissionInfo invalid_info;
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(10),
+                                           QuicPacketNumber(42));
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(),
+                                           QuicPacketNumber(42));
+        EXPECT_FALSE(invalid_info.HasFirstSentAfterLoss());
+      },
+      "Invalid first_sent_after_loss");
+
+  // Non-increasing packet numbers trigger QUIC_BUG and clear the offset.
+  EXPECT_QUIC_BUG(
+      {
+        QuicTransmissionInfo invalid_info;
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(10),
+                                           QuicPacketNumber(42));
+        invalid_info.SetFirstSentAfterLoss(QuicPacketNumber(10),
+                                           QuicPacketNumber(10));
+        EXPECT_FALSE(invalid_info.HasFirstSentAfterLoss());
+      },
+      "Invalid first_sent_after_loss");
+
+  // Offsets exceeding 32 bits trigger QUIC_BUG and clear the offset.
+  const QuicPacketNumber overflow_pn =
+      base_pn + (static_cast<uint64_t>(
+                     QuicTransmissionInfo::kMaxFirstSentAfterLossOffset) +
+                 5);
+  EXPECT_QUIC_BUG(
+      {
+        QuicTransmissionInfo overflow_info;
+        overflow_info.SetFirstSentAfterLoss(base_pn, after_loss_pn);
+        overflow_info.SetFirstSentAfterLoss(base_pn, overflow_pn);
+        EXPECT_FALSE(overflow_info.HasFirstSentAfterLoss());
+      },
+      "Invalid first_sent_after_loss");
+}
+
+TEST(QuicTransmissionInfoTest, MoveTransfersHeapFramesWithoutReallocation) {
+  QuicTransmissionInfo src;
+  // Exceed inline capacity (1) so QuicFrames allocates on the heap.
+  src.retransmittable_frames.push_back(QuicFrame(QuicPingFrame()));
+  src.retransmittable_frames.push_back(QuicFrame(QuicPingFrame()));
+  const QuicFrame* original_data = src.retransmittable_frames.data();
+
+  QuicTransmissionInfo dst(std::move(src));
+  EXPECT_EQ(dst.retransmittable_frames.size(), 2u);
+  EXPECT_EQ(dst.retransmittable_frames.data(), original_data);
 }
 
 }  // namespace

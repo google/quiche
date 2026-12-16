@@ -284,7 +284,7 @@ class QUICHE_EXPORT QuicUnackedPacketMap {
   // Returns true if packet may be associated with retransmittable data
   // directly or through retransmissions.
   bool IsPacketUsefulForRetransmittableData(
-      const QuicTransmissionInfo& info) const;
+      QuicPacketNumber packet_number, const QuicTransmissionInfo& info) const;
 
   // Returns true if the packet no longer has a purpose in the map.
   bool IsPacketUseless(QuicPacketNumber packet_number,

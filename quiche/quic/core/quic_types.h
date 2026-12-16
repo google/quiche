@@ -490,7 +490,7 @@ QUICHE_EXPORT std::string CongestionControlTypeToString(
 // progresses through. When retransmitting a packet, the encryption level needs
 // to be specified so that it is retransmitted at a level which the peer can
 // understand.
-enum EncryptionLevel : int8_t {
+enum EncryptionLevel : uint8_t {
   ENCRYPTION_INITIAL = 0,
   ENCRYPTION_HANDSHAKE = 1,
   ENCRYPTION_ZERO_RTT = 2,
@@ -500,7 +500,7 @@ enum EncryptionLevel : int8_t {
 };
 
 inline bool EncryptionLevelIsValid(EncryptionLevel level) {
-  return ENCRYPTION_INITIAL <= level && level < NUM_ENCRYPTION_LEVELS;
+  return level < NUM_ENCRYPTION_LEVELS;
 }
 
 QUICHE_EXPORT std::string EncryptionLevelToString(EncryptionLevel level);
