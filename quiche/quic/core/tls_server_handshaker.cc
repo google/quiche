@@ -1087,7 +1087,7 @@ ssl_select_cert_result_t TlsServerHandshaker::EarlySelectCertCallback(
       QUIC_CODE_COUNT(quic_address_validated_for_zero_rtt);
     } else {
       QUIC_CODE_COUNT(quic_address_not_validated_for_zero_rtt);
-      if (tls_connection_.ssl_config().require_retry_token_for_zero_rtt) {
+      if (tls_connection_.ssl_config().require_address_token_for_zero_rtt) {
         tls_connection_.DisableEarlyData();
       }
     }

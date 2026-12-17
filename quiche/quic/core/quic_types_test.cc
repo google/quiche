@@ -41,9 +41,9 @@ TEST(QuicSSLConfigTest, Equality) {
   config2.reject_unusable_ech_config = true;
   EXPECT_EQ(config1, config2);
 
-  config1.require_retry_token_for_zero_rtt = true;
+  config1.require_address_token_for_zero_rtt = true;
   EXPECT_NE(config1, config2);
-  config2.require_retry_token_for_zero_rtt = true;
+  config2.require_address_token_for_zero_rtt = true;
   EXPECT_EQ(config1, config2);
 }
 

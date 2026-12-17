@@ -1107,9 +1107,9 @@ class TestQuicSpdyServerSession : public QuicServerSessionBase {
     if (server_padding_enabled_.has_value()) {
       ssl_config.server_padding_enabled = *server_padding_enabled_;
     }
-    if (require_retry_token_for_zero_rtt_.has_value()) {
-      ssl_config.require_retry_token_for_zero_rtt =
-          *require_retry_token_for_zero_rtt_;
+    if (require_address_token_for_zero_rtt_.has_value()) {
+      ssl_config.require_address_token_for_zero_rtt =
+          *require_address_token_for_zero_rtt_;
     }
 
     return ssl_config;
@@ -1122,8 +1122,8 @@ class TestQuicSpdyServerSession : public QuicServerSessionBase {
   void set_server_padding_enabled(std::optional<bool> enabled) {
     server_padding_enabled_ = enabled;
   }
-  void set_require_retry_token_for_zero_rtt(std::optional<bool> required) {
-    require_retry_token_for_zero_rtt_ = required;
+  void set_require_address_token_for_zero_rtt(std::optional<bool> required) {
+    require_address_token_for_zero_rtt_ = required;
   }
 
  private:
@@ -1138,9 +1138,9 @@ class TestQuicSpdyServerSession : public QuicServerSessionBase {
   // If not nullopt, override the server_padding_enabled value from base class'
   // ssl_config.
   std::optional<bool> server_padding_enabled_;
-  // If not nullopt, override the require_retry_token_for_zero_rtt value from
+  // If not nullopt, override the require_address_token_for_zero_rtt value from
   // base class' ssl_config.
-  std::optional<bool> require_retry_token_for_zero_rtt_;
+  std::optional<bool> require_address_token_for_zero_rtt_;
 };
 
 class TestQuicSpdyClientSession : public QuicSpdyClientSessionBase {

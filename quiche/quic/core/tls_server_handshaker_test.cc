@@ -322,8 +322,8 @@ class TlsServerHandshakerTest : public QuicTestWithParam<TestParams> {
             server_connection_, DefaultQuicConfig(), supported_versions_,
             server_crypto_config_.get(), &server_compressed_certs_cache_);
     server_session->set_client_cert_mode(initial_client_cert_mode_);
-    server_session->set_require_retry_token_for_zero_rtt(
-        initial_require_retry_token_for_zero_rtt_);
+    server_session->set_require_address_token_for_zero_rtt(
+        initial_require_address_token_for_zero_rtt_);
     server_session->Initialize();
 
     // We advance the clock initially because the default time is zero and the
@@ -554,7 +554,7 @@ class TlsServerHandshakerTest : public QuicTestWithParam<TestParams> {
   QuicCompressedCertsCache server_compressed_certs_cache_;
   QuicServerId server_id_;
   ClientCertMode initial_client_cert_mode_ = ClientCertMode::kNone;
-  std::optional<bool> initial_require_retry_token_for_zero_rtt_;
+  std::optional<bool> initial_require_address_token_for_zero_rtt_;
 
   // Client state.
   PacketSavingConnection* client_connection_;
@@ -1972,7 +1972,7 @@ TEST_P(TlsServerHandshakerTest, ZeroRttRejectedWithoutRetryToken) {
   if (GetParam().disable_resumption) {
     return;
   }
-  initial_require_retry_token_for_zero_rtt_ = true;
+  initial_require_address_token_for_zero_rtt_ = true;
   SetQuicFlag(quic_reject_retry_token_in_initial_packet, false);
 
   // Initial 1-RTT connection has no retry token and does not attempt early
@@ -2006,7 +2006,7 @@ TEST_P(TlsServerHandshakerTest,
   if (GetParam().disable_resumption) {
     return;
   }
-  initial_require_retry_token_for_zero_rtt_ = false;
+  initial_require_address_token_for_zero_rtt_ = false;
   SetQuicFlag(quic_reject_retry_token_in_initial_packet, false);
 
   // Initial 1-RTT connection issues a 0-RTT-capable ticket.
@@ -2019,7 +2019,7 @@ TEST_P(TlsServerHandshakerTest,
       last_select_cert_args().ssl_config.early_data_enabled.value_or(true));
 
   // Resumed connection without a validated retry token still accepts 0-RTT
-  // when require_retry_token_for_zero_rtt is false.
+  // when require_address_token_for_zero_rtt is false.
   SetQuicFlag(quic_reject_retry_token_in_initial_packet, true);
   RunSyncHandshakeWithFakeProofSourceHandle();
   ExpectHandshakeSuccessful();
@@ -2037,7 +2037,7 @@ TEST_P(TlsServerHandshakerTest,
   if (GetParam().disable_resumption) {
     return;
   }
-  initial_require_retry_token_for_zero_rtt_ = true;
+  initial_require_address_token_for_zero_rtt_ = true;
   SetQuicFlag(quic_reject_retry_token_in_initial_packet, false);
 
   // Connection 1: initial 1-RTT handshake without a retry token still issues a
@@ -2050,7 +2050,7 @@ TEST_P(TlsServerHandshakerTest,
       last_select_cert_args().ssl_config.early_data_enabled.value_or(true));
 
   // Connection 2: resumed handshake carrying the validated retry token accepts
-  // 0-RTT when require_retry_token_for_zero_rtt is enabled.
+  // 0-RTT when require_address_token_for_zero_rtt is enabled.
   RunSyncHandshakeWithFakeProofSourceHandle();
   ExpectHandshakeSuccessful();
   EXPECT_TRUE(server_connection_->GetStats().address_validated_via_token);
