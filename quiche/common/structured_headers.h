@@ -102,9 +102,11 @@ class QUICHE_EXPORT Item {
   explicit Item(double value) noexcept;
   explicit Item(bool value) noexcept;
 
-  // Prevent pointers from implicitly converting to bool.
+  // Prevent pointers and pointer-to-member types from converting to bool.
   template <typename T>
-  explicit Item(const T*) = delete;
+  explicit Item(T*) = delete;
+  template <typename T, typename C>
+  explicit Item(T C::*) = delete;
   explicit Item(std::nullptr_t) = delete;
 
   Item(string_t, const char* value);
@@ -500,10 +502,12 @@ class QUICHE_EXPORT ItemView final {
   ItemView(double value) noexcept;
   ItemView(bool value) noexcept;
 
-  // Prevent pointers from implicitly converting to bool.
+  // Prevent pointers and pointer-to-member types from converting to bool.
   template <typename T>
-  explicit ItemView(const T*) = delete;
-  explicit ItemView(std::nullptr_t) = delete;
+  ItemView(T*) = delete;
+  template <typename T, typename C>
+  ItemView(T C::*) = delete;
+  ItemView(std::nullptr_t) = delete;
 
   ItemView(string_t,
            absl::string_view value ABSL_ATTRIBUTE_LIFETIME_BOUND) noexcept;

@@ -5,9 +5,11 @@
 #include "quiche/common/structured_headers.h"
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "quiche/common/platform/api/quiche_test.h"
@@ -301,6 +303,12 @@ const struct DictionaryTestCase {
                  {{"a", {Item(true), {BooleanParam("b", true)}}}})},
      nullptr},
 };
+template <typename T>
+constexpr bool kPointerConversionDisallowed =
+    !std::is_constructible_v<Item, T> && !std::is_convertible_v<T, Item> &&
+    !std::is_constructible_v<ItemView, T> &&
+    !std::is_convertible_v<T, ItemView>;
+
 }  // namespace
 
 TEST(StructuredHeaderTest, ParseBareItem) {
@@ -931,6 +939,30 @@ TEST(StructuredHeaderTest, ParameterizedMemberGetWithParams) {
     ASSERT_TRUE(inner_list_ptr);
     EXPECT_EQ(*inner_list_ptr, InnerList(items, params));
   }
+}
+
+TEST(StructuredHeaderTest, PointerConversionDisallowed) {
+  struct Dummy {};
+
+  static_assert(kPointerConversionDisallowed<const char*>);
+  static_assert(kPointerConversionDisallowed<char*>);
+  static_assert(kPointerConversionDisallowed<const char (&)[6]>);
+  static_assert(kPointerConversionDisallowed<int*>);
+  static_assert(kPointerConversionDisallowed<const int*>);
+  static_assert(kPointerConversionDisallowed<volatile int*>);
+  static_assert(kPointerConversionDisallowed<const volatile int*>);
+  static_assert(kPointerConversionDisallowed<void*>);
+  static_assert(kPointerConversionDisallowed<const void*>);
+  static_assert(kPointerConversionDisallowed<volatile void*>);
+  static_assert(kPointerConversionDisallowed<void (*)()>);
+  static_assert(kPointerConversionDisallowed<void (*)() noexcept>);
+  static_assert(kPointerConversionDisallowed<void (&)()>);
+  static_assert(kPointerConversionDisallowed<int Dummy::*>);
+  static_assert(kPointerConversionDisallowed<const int Dummy::*>);
+  static_assert(kPointerConversionDisallowed<void (Dummy::*)()>);
+  static_assert(kPointerConversionDisallowed<void (Dummy::*)() const>);
+  static_assert(kPointerConversionDisallowed<void (Dummy::*)() noexcept>);
+  static_assert(kPointerConversionDisallowed<std::nullptr_t>);
 }
 
 }  // namespace structured_headers
