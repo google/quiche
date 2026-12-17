@@ -1607,12 +1607,20 @@ size_t QuicPacketCreator::GenerateRemainingCryptoFrames(
             level, write_length - total_bytes_consumed,
             offset + total_bytes_consumed, full_padding,
             next_transmission_type_, &frame)) {
-      if (bundle_crypto_with_other_frames_ && HasPendingFrames()) {
-        // When bundling, prior retransmittable frames (or an earlier CRYPTO
-        // frame) may have filled the current packet. Flush it and retry on an
-        // empty packet.
+      if (HasPendingFrames() &&
+          (HasPendingRetransmittableFrames() || !HasSoftMaxPacketLength()) &&
+          (bundle_crypto_with_other_frames_ ||
+           flush_packet_when_crypto_frame_does_not_fit_)) {
+        if (flush_packet_when_crypto_frame_does_not_fit_) {
+          QUIC_RELOADABLE_FLAG_COUNT(
+              quic_flush_packet_when_crypto_frame_does_not_fit);
+        }
+        // Prior frames (such as an earlier CRYPTO frame) filled the current
+        // packet. Flush it and retry on an empty packet.
         FlushCurrentPacket();
-        continue;
+        if (!HasPendingFrames()) {
+          continue;
+        }
       }
       // The only pending data in the packet is non-retransmittable frames.
       // I'm assuming here that they won't occupy so much of the packet that a

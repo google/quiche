@@ -777,6 +777,10 @@ class QUICHE_EXPORT QuicPacketCreator {
   // Latched value of quic_min_2byte_packet_number flag.
   const bool min_2byte_packet_number_ : 1 =
       GetQuicReloadableFlag(quic_min_2byte_packet_number);
+
+  // Latched value of quic_flush_packet_when_crypto_frame_does_not_fit flag.
+  const bool flush_packet_when_crypto_frame_does_not_fit_ : 1 =
+      GetQuicReloadableFlag(quic_flush_packet_when_crypto_frame_does_not_fit);
 };
 
 }  // namespace quic

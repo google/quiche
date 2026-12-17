@@ -15,6 +15,8 @@
 #include "quiche/quic/core/crypto/crypto_protocol.h"
 #include "quiche/quic/core/crypto/null_encrypter.h"
 #include "quiche/quic/core/quic_error_codes.h"
+#include "quiche/quic/core/quic_framer.h"
+#include "quiche/quic/core/quic_packet_creator.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_utils.h"
 #include "quiche/quic/platform/api/quic_expect_bug.h"
@@ -919,6 +921,114 @@ TEST_F(QuicCryptoStreamTest,
   stream_->WritePendingCryptoRetransmission();
   EXPECT_FALSE(stream_->HasPendingCryptoRetransmission());
   EXPECT_EQ(ENCRYPTION_ZERO_RTT, connection_->encryption_level());
+}
+
+TEST_F(QuicCryptoStreamTest,
+       RetransmitFramesFlushesWhenFirstInitialCryptoFrameFillsPacket) {
+  SetQuicReloadableFlag(quic_flush_packet_when_crypto_frame_does_not_fit, true);
+  SetQuicReloadableFlag(quic_bundle_crypto_retransmits, true);
+
+  auto* connection =
+      new MockQuicConnection(&helper_, &alarm_factory_, Perspective::IS_SERVER);
+  MockQuicSpdySession session(connection, /*create_mock_crypto_stream=*/false);
+  auto* stream = new MockQuicCryptoStream(&session);
+  session.SetCryptoStream(stream);
+  session.Initialize();
+  if (!VersionIsIetfQuic(connection->transport_version())) {
+    return;
+  }
+  QuicConnectionPeer::SetAddressValidated(connection);
+  EXPECT_TRUE(session.bundle_retransmitted_crypto_frames());
+
+  EXPECT_CALL(*static_cast<MockPacketWriter*>(connection->writer()),
+              WritePacket(_, _, _, _, _, _))
+      .WillRepeatedly(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  EXPECT_CALL(*connection, SendCryptoData(_, _, _))
+      .WillRepeatedly(Invoke(
+          connection, &MockQuicConnection::QuicConnection_SendCryptoData));
+
+  QuicPacketCreator* creator = QuicConnectionPeer::GetPacketCreator(connection);
+  const size_t bytes_free = creator->BytesFree();
+  const size_t min_frame_size =
+      QuicFramer::GetMinCryptoFrameSize(/*offset=*/0, bytes_free);
+  const size_t first_frame_length = bytes_free - min_frame_size;
+
+  const std::string data(first_frame_length + 100, 'a');
+  stream->WriteCryptoData(ENCRYPTION_INITIAL, data);
+
+  connection->SetEncrypter(
+      ENCRYPTION_HANDSHAKE,
+      std::make_unique<NullEncrypter>(Perspective::IS_SERVER));
+  connection->SetDefaultEncryptionLevel(ENCRYPTION_HANDSHAKE);
+  EXPECT_EQ(ENCRYPTION_HANDSHAKE, connection->encryption_level());
+
+  // Retransmitting two ENCRYPTION_INITIAL CRYPTO frames where the first fills
+  // the packet should flush the first packet and send the second in a new
+  // packet without triggering a QUIC_BUG.
+  QuicCryptoFrame frame1(ENCRYPTION_INITIAL, 0, first_frame_length);
+  QuicCryptoFrame frame2(ENCRYPTION_INITIAL, first_frame_length + 10, 5);
+  QuicFrames frames;
+  frames.push_back(QuicFrame(&frame1));
+  frames.push_back(QuicFrame(&frame2));
+
+  EXPECT_CALL(*static_cast<MockPacketWriter*>(connection->writer()),
+              WritePacket(_, _, _, _, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  EXPECT_TRUE(session.RetransmitFrames(frames, PTO_RETRANSMISSION));
+  EXPECT_EQ(ENCRYPTION_HANDSHAKE, connection->encryption_level());
+}
+
+TEST_F(QuicCryptoStreamTest,
+       WritePendingCryptoRetransmissionFlushesWhenFirstInitialFrameFills) {
+  SetQuicReloadableFlag(quic_flush_packet_when_crypto_frame_does_not_fit, true);
+
+  auto* connection =
+      new MockQuicConnection(&helper_, &alarm_factory_, Perspective::IS_CLIENT);
+  MockQuicSpdySession session(connection, /*create_mock_crypto_stream=*/false);
+  auto* stream = new MockQuicCryptoStream(&session);
+  session.SetCryptoStream(stream);
+  session.Initialize();
+  if (!VersionIsIetfQuic(connection->transport_version())) {
+    return;
+  }
+
+  EXPECT_CALL(*static_cast<MockPacketWriter*>(connection->writer()),
+              WritePacket(_, _, _, _, _, _))
+      .WillRepeatedly(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  EXPECT_CALL(*connection, SendCryptoData(_, _, _))
+      .WillRepeatedly(Invoke(
+          connection, &MockQuicConnection::QuicConnection_SendCryptoData));
+
+  QuicPacketCreator* creator = QuicConnectionPeer::GetPacketCreator(connection);
+  const size_t bytes_free = creator->BytesFree();
+  constexpr QuicStreamOffset kFirstOffset = 59;
+  const size_t min_frame_size =
+      QuicFramer::GetMinCryptoFrameSize(kFirstOffset, bytes_free);
+  const size_t first_frame_length = bytes_free - min_frame_size - 1;
+
+  const std::string data(3000, 'a');
+  stream->WriteCryptoData(ENCRYPTION_INITIAL, data);
+
+  // Two non-contiguous lost INITIAL CRYPTO ranges where the first range leaves
+  // only 1 byte free in the packet (as seen with multi-packet Chaos
+  // Protection).
+  QuicCryptoFrame lost_frame1(ENCRYPTION_INITIAL, kFirstOffset,
+                              first_frame_length);
+  QuicCryptoFrame lost_frame2(ENCRYPTION_INITIAL, 2479, 500);
+  stream->OnCryptoFrameLost(&lost_frame1);
+  stream->OnCryptoFrameLost(&lost_frame2);
+  EXPECT_TRUE(stream->HasPendingCryptoRetransmission());
+
+  EXPECT_CALL(*static_cast<MockPacketWriter*>(connection->writer()),
+              WritePacket(_, _, _, _, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(WriteResult(WRITE_STATUS_OK, 0)));
+  {
+    QuicConnection::ScopedPacketFlusher flusher(connection);
+    stream->WritePendingCryptoRetransmission();
+  }
+  EXPECT_FALSE(stream->HasPendingCryptoRetransmission());
 }
 
 }  // namespace
