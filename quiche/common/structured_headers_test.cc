@@ -610,6 +610,7 @@ TEST(StructuredHeaderTest, SerializeUnparseableDecimals) {
     double value;
     const char* canonical;
   } float_test_cases[] = {
+      {"zero", 0.0, "0.0"},
       {"negative 0", -0.0, "0.0"},
       {"-0.0001", -0.0001, "0.0"},
       {"-0.0005 rounds half to even zero", -0.0005, "0.0"},
@@ -617,7 +618,13 @@ TEST(StructuredHeaderTest, SerializeUnparseableDecimals) {
       {"just below -0.0005 rounds to -0.001", -std::nextafter(0.0005, 1.0),
        "-0.001"},
       {"0.0001", 0.0001, "0.0"},
+      {"0.0005 rounds half to even zero", 0.0005, "0.0"},
+      {"just above 0.0005 rounds to 0.001", std::nextafter(0.0005, 1.0),
+       "0.001"},
       {"0.0000001", 0.0000001, "0.0"},
+      {"leading zero fractional digit", 0.01, "0.01"},
+      {"leading zero fractional digit with integer part", 1.05, "1.05"},
+      {"middle zero fractional digit", 1.105, "1.105"},
       {"1.0001", 1.0001, "1.0"},
       {"1.0009", 1.0009, "1.001"},
       {"round positive odd decimal", 0.0015, "0.002"},

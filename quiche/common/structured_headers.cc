@@ -22,7 +22,6 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "quiche/common/platform/api/quiche_client_stats.h"
 #include "quiche/common/platform/api/quiche_logging.h"
@@ -660,49 +659,58 @@ class StructuredHeaderSerializer {
             [&](double decimal_value) {
               // Serializes a Decimal ([RFC8941] 4.1.5).
               if (!std::isfinite(decimal_value) ||
-                  fabs(decimal_value) >= kTooLargeDecimal)
+                  std::fabs(decimal_value) >= kTooLargeDecimal) {
                 return false;
+              }
 
               // Save the sign before taking the absolute value and rounding;
               // emit '-' only if the rounded value is still non-zero so that
               // values in [-0.0005, 0.0) serialize as "0.0" rather than "-0.0"
               // ([RFC8941] 4.1.5, steps 2 and 5).
               const bool is_negative = decimal_value < 0;
-              decimal_value = fabs(decimal_value);
+              decimal_value = std::fabs(decimal_value);
               // Exact decimal ties like 0.5015 and 2.0005 are not exact in
               // binary floating point, so `decimal_value * 1000.0` can land 1
               // ULP below or above the half-integer midpoint. Because both
-              // `midpoint = floor + 0.5` and `1000.0` are exact in `double` for
-              // all in-range decimals (`< 1e12`), IEEE 754 division
+              // `midpoint = floored + 0.5` and `1000.0` are exact in `double`
+              // for all in-range decimals (`< 1e12`), IEEE 754 division
               // `midpoint / 1000.0` produces the exact same `double` as the
-              // decimal tie `(floor + 0.5) / 1000`.
+              // decimal tie `(floored + 0.5) / 1000`.
               // See
               // https://github.com/httpwg/structured-field-tests/issues/113.
               const double scaled = decimal_value * 1000.0;
-              const double midpoint = std::floor(scaled) + 0.5;
-              decimal_value =
-                  std::nearbyint(midpoint / 1000.0 == decimal_value ? midpoint
-                                                                    : scaled) /
-                  1000.0;
-              if (is_negative && decimal_value > 0.0) {
-                output_.push_back('-');
+              const double floored = std::floor(scaled);
+              const double midpoint = floored + 0.5;
+              int64_t rounded = static_cast<int64_t>(floored);
+              if (midpoint / 1000.0 == decimal_value || scaled == midpoint) {
+                if (rounded % 2 != 0) {
+                  ++rounded;
+                }
+              } else if (scaled > midpoint) {
+                ++rounded;
+              }
+              QUICHE_DCHECK_GE(rounded, 0);
+              QUICHE_DCHECK_LE(rounded, kMaxInteger);
+
+              const int64_t integer_part = rounded / 1000;
+              const int fractional_part = static_cast<int>(rounded % 1000);
+
+              // Format up to 3 fractional digits, stripping trailing zeros
+              // while keeping at least one digit after the decimal point
+              // ([RFC8941] 4.1.5, steps 7-9).
+              char fractional_digits[3] = {
+                  static_cast<char>('0' + fractional_part / 100),
+                  static_cast<char>('0' + (fractional_part / 10) % 10),
+                  static_cast<char>('0' + fractional_part % 10),
+              };
+              size_t fractional_length = 3;
+              if (fractional_digits[2] == '0') {
+                fractional_length = fractional_digits[1] == '0' ? 1 : 2;
               }
 
-              // Use standard library functions to write the decimal, and then
-              // truncate if necessary to conform to spec.
-
-              // Maximum is 12 integer digits, one decimal point, three
-              // fractional digits, and a null terminator.
-              char buffer[17];
-              absl::SNPrintF(buffer, std::size(buffer), "%#.3f", decimal_value);
-
-              // Strip any trailing 0s after the decimal point, but leave at
-              // least one digit after it in all cases. (So 1.230 becomes 1.23,
-              // but 1.000 becomes 1.0.)
-              absl::string_view formatted_number(buffer);
-              auto truncate_index = formatted_number.find_last_not_of('0');
-              if (formatted_number[truncate_index] == '.') truncate_index++;
-              output_.append(formatted_number.substr(0, truncate_index + 1));
+              absl::StrAppend(
+                  &output_, is_negative && rounded > 0 ? "-" : "", integer_part,
+                  ".", absl::string_view(fractional_digits, fractional_length));
               return true;
             },
             [&](bool value) {
