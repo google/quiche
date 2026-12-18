@@ -198,7 +198,8 @@ class QUICHE_EXPORT BandwidthSamplerInterface {
   virtual void OnPacketNeutered(QuicPacketNumber packet_number) = 0;
 
   struct QUICHE_EXPORT CongestionEventSample {
-    // The maximum bandwidth sample from all acked packets.
+    // The maximum bandwidth sample from all acked packets (or the newest
+    // non-zero sample when SetOneBwSamplePerAck is enabled).
     // QuicBandwidth::Zero() if no samples are available.
     QuicBandwidth sample_max_bandwidth = QuicBandwidth::Zero();
     // Whether |sample_max_bandwidth| is from a app-limited sample.
@@ -392,6 +393,10 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
   void SetClampBandwidthWithReceiveTimestamps(bool value) {
     clamp_bandwidth_with_receive_timestamps_ = value;
   }
+
+  // If true, OnCongestionEvent uses the newest non-zero bandwidth sample
+  // instead of the maximum across all acked packets.
+  void SetOneBwSamplePerAck(bool value) { one_bw_sample_per_ack_ = value; }
 
   void SetReduceExtraAckedOnBandwidthIncrease(bool value) {
     max_ack_height_tracker_.SetReduceExtraAckedOnBandwidthIncrease(value);
@@ -641,6 +646,9 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
 
   // True if connection option 'BTSC' is set.
   bool clamp_bandwidth_with_receive_timestamps_ = false;
+
+  // True if connection option 'BS1S' is set.
+  bool one_bw_sample_per_ack_ = false;
 
   const bool remove_obsolete_packets_on_send_ =
       GetQuicReloadableFlag(quic_sampler_remove_obsolete_packets);

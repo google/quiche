@@ -290,6 +290,11 @@ void BbrSender::ApplyConnectionOptions(
   if (ContainsQuicTag(connection_options, kBTSC)) {
     sampler_.SetClampBandwidthWithReceiveTimestamps(true);
   }
+  if (GetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack) &&
+      ContainsQuicTag(connection_options, kBS1S)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_bbr_one_bw_sample_per_ack, 1, 2);
+    sampler_.SetOneBwSamplePerAck(true);
+  }
 }
 
 void BbrSender::AdjustNetworkParameters(const NetworkParams& params) {

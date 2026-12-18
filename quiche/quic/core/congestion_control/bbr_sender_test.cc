@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "quiche/quic/core/congestion_control/rtt_stats.h"
@@ -356,6 +357,78 @@ TEST_F(BbrSenderTest, SimpleTransferBBRB) {
   // The margin here is quite high, since there exists a possibility that the
   // connection just exited high gain cycle.
   EXPECT_APPROX_EQ(kTestRtt, rtt_stats_->smoothed_rtt(), 0.2f);
+}
+
+TEST_F(BbrSenderTest, SimpleTransferBS1S) {
+  SetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack, true);
+  SetConnectionOption(kBS1S);
+  CreateDefaultSetup();
+
+  DoSimpleTransfer(12 * 1024 * 1024, QuicTime::Delta::FromSeconds(30));
+  EXPECT_EQ(BbrSender::PROBE_BW, sender_->ExportDebugState().mode);
+  EXPECT_APPROX_EQ(kTestLinkBandwidth,
+                   sender_->ExportDebugState().max_bandwidth, 0.01f);
+  EXPECT_EQ(0u, bbr_sender_.connection()->GetStats().packets_lost);
+  EXPECT_FALSE(sender_->ExportDebugState().last_sample_is_app_limited);
+}
+
+TEST_F(BbrSenderTest, ConnectionOptionBS1SUsesSingleSamplePerAck) {
+  constexpr QuicByteCount kPacketSize = 1280;
+  const QuicBandwidth expected_bs1s_bandwidth =
+      QuicBandwidth::FromBytesPerSecond(kPacketSize * 100);
+  const QuicBandwidth expected_default_bandwidth =
+      QuicBandwidth::FromBytesPerSecond(kPacketSize * 120);
+
+  auto run_burst_ack = [&](bool enable_flag, bool enable_bs1s) {
+    SetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack, enable_flag);
+    QuicTime now = QuicTime::Zero() + QuicTime::Delta::FromSeconds(1);
+    RttStats rtt_stats;
+    QuicConnectionStats stats;
+    BbrSender sender(
+        now, &rtt_stats,
+        QuicSentPacketManagerPeer::GetUnackedPacketMap(
+            QuicConnectionPeer::GetSentPacketManager(bbr_sender_.connection())),
+        kInitialCongestionWindowPackets,
+        GetQuicFlag(quic_max_congestion_window), &random_, &stats);
+    if (enable_bs1s) {
+      QuicConfig config;
+      QuicConfigPeer::SetReceivedConnectionOptions(&config, {kBS1S});
+      sender.SetFromConfig(config, Perspective::IS_SERVER);
+    }
+
+    sender.OnPacketSent(now, /*bytes_in_flight=*/0, QuicPacketNumber(1),
+                        kPacketSize, HAS_RETRANSMITTABLE_DATA);
+    now = now + QuicTime::Delta::FromMilliseconds(15);
+    sender.OnPacketSent(now, kPacketSize, QuicPacketNumber(2), kPacketSize,
+                        HAS_RETRANSMITTABLE_DATA);
+    sender.OnCongestionEvent(
+        /*rtt_updated=*/true, 2 * kPacketSize, now,
+        {AckedPacket(QuicPacketNumber(1), kPacketSize, std::nullopt)}, {}, 0,
+        0);
+
+    sender.OnPacketSent(now, kPacketSize, QuicPacketNumber(3), kPacketSize,
+                        HAS_RETRANSMITTABLE_DATA);
+    sender.OnPacketSent(now, 2 * kPacketSize, QuicPacketNumber(4), kPacketSize,
+                        HAS_RETRANSMITTABLE_DATA);
+    now = now + QuicTime::Delta::FromMilliseconds(25);
+    sender.OnPacketSent(now, 3 * kPacketSize, QuicPacketNumber(5), kPacketSize,
+                        HAS_RETRANSMITTABLE_DATA);
+    sender.OnCongestionEvent(
+        /*rtt_updated=*/true, 4 * kPacketSize, now,
+        {AckedPacket(QuicPacketNumber(2), kPacketSize, std::nullopt),
+         AckedPacket(QuicPacketNumber(3), kPacketSize, std::nullopt),
+         AckedPacket(QuicPacketNumber(4), kPacketSize, std::nullopt),
+         AckedPacket(QuicPacketNumber(5), kPacketSize, std::nullopt)},
+        {}, 0, 0);
+    return sender.ExportDebugState().max_bandwidth;
+  };
+
+  EXPECT_EQ(expected_bs1s_bandwidth,
+            run_burst_ack(/*enable_flag=*/true, /*enable_bs1s=*/true));
+  EXPECT_EQ(expected_default_bandwidth,
+            run_burst_ack(/*enable_flag=*/true, /*enable_bs1s=*/false));
+  EXPECT_EQ(expected_default_bandwidth,
+            run_burst_ack(/*enable_flag=*/false, /*enable_bs1s=*/true));
 }
 
 // Test a simple transfer in a situation when the buffer is less than BDP.

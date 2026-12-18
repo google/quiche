@@ -985,5 +985,188 @@ TEST_P(BandwidthSamplerTest, ReceiveTimestampsDisabledByDefault) {
   }
 }
 
+TEST_P(BandwidthSamplerTest, OneBwSamplePerAck) {
+  const QuicBandwidth expected_bandwidth =
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100);
+
+  // Send packet 1 at t = 1.00s, and send packet 2 at t = 1.015s right before
+  // acking packet 1 so the sampler does not become quiescent.
+  SendPacket(1);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(15));
+  SendPacket(2);
+  AckPacket(1);
+
+  // Send packets 3 and 4 in a burst at t = 1.015s, and packet 5 at t = 1.04s
+  // (so 4 packets are sent after packet 1 over 40ms = expected_bandwidth).
+  SendPacket(3);
+  SendPacket(4);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(25));
+  SendPacket(5);
+
+  // When packets 2-5 are acked together at t = 1.04s (25ms after packet 1's
+  // ACK), packet 4 has an inflated sample due to the initial burst, while
+  // packet 5 (representing the full acked flight) has a sample of
+  // expected_bandwidth.
+  sampler_.SetOneBwSamplePerAck(true);
+  BandwidthSampler::CongestionEventSample sample =
+      OnCongestionEvent(/*acked_packet_numbers=*/{2, 3, 4, 5},
+                        /*lost_packet_numbers=*/{});
+  EXPECT_EQ(expected_bandwidth, sample.sample_max_bandwidth);
+  EXPECT_FALSE(sample.sample_is_app_limited);
+}
+
+TEST_P(BandwidthSamplerTest, OneBwSamplePerAckUsesLastSampleAppLimitedState) {
+  const QuicBandwidth expected_bandwidth =
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100);
+
+  // Send packet 1 at t = 1.00s and packet 2 at t = 1.015s, then ack packet 1
+  // so packets 2-4 are not app-limited.
+  SendPacket(1);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(15));
+  SendPacket(2);
+  AckPacket(1);
+
+  SendPacket(3);
+  SendPacket(4);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(25));
+  // Mark app-limited right before sending packet 5 so packet 5 is app-limited
+  // while packets 2-4 are not.
+  sampler_.OnAppLimited();
+  SendPacket(5);
+
+  sampler_.SetOneBwSamplePerAck(true);
+  BandwidthSampler::CongestionEventSample sample =
+      OnCongestionEvent(/*acked_packet_numbers=*/{2, 3, 4, 5},
+                        /*lost_packet_numbers=*/{});
+  EXPECT_EQ(expected_bandwidth, sample.sample_max_bandwidth);
+  EXPECT_TRUE(sample.sample_is_app_limited);
+}
+
+TEST_P(BandwidthSamplerTest,
+       OneBwSamplePerAckSkipsTrailingZeroBandwidthSample) {
+  const QuicBandwidth expected_bandwidth =
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 50);
+
+  // Send and ack packet 1 to exit the initial app-limited phase and return to
+  // quiescence.
+  SendPacket(1);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  AckPacket(1);
+
+  // Send packet 2 from quiescence at t = 1.01s (not app-limited), then send a
+  // zero-byte app-limited packet 3 at t = 1.02s so packet 3's send_rate (and
+  // therefore bandwidth) is zero while its state_at_send is still valid.
+  SendPacket(2);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  sampler_.OnAppLimited();
+  SendPacketInner(3, /*bytes=*/0, HAS_RETRANSMITTABLE_DATA);
+
+  // Acking {2, 3} at t = 1.03s should skip packet 3's zero-bandwidth sample
+  // and keep packet 2's bandwidth and non-app-limited state.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  sampler_.SetOneBwSamplePerAck(true);
+  BandwidthSampler::CongestionEventSample sample =
+      OnCongestionEvent(/*acked_packet_numbers=*/{2, 3},
+                        /*lost_packet_numbers=*/{});
+  EXPECT_EQ(expected_bandwidth, sample.sample_max_bandwidth);
+  EXPECT_FALSE(sample.sample_is_app_limited);
+}
+
+TEST_P(BandwidthSamplerTest, LimitsMaxAckHeightBySendRate) {
+  sampler_.SetLimitMaxAckHeightTrackerBySendRate(true);
+
+  // Send packets 1-5 at t = 1.000s and packets 6-7 at t = 1.001s (send_rate of
+  // packets 6-7 is >= 5000 packets/s).
+  for (int i = 1; i <= 5; ++i) {
+    SendPacket(i);
+  }
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  SendPacket(6);
+  SendPacket(7);
+
+  // Ack packets 1-5 at t = 1.020s to start an aggregation epoch with 5 packets.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(19));
+  OnCongestionEvent(/*acked_packet_numbers=*/{1, 2, 3, 4, 5},
+                    /*lost_packet_numbers=*/{});
+
+  // Ack packets 6-7 at t = 1.030s (ack_rate <= 233 pkt/s, send_rate >= 5000
+  // pkt/s). Using send_rate makes expected bytes over 10ms >> 5 pkts
+  // (resetting the epoch: extra_acked == 0); ack_rate alone would yield > 0.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  bytes_in_flight_ -= 2 * kRegularPacketSize;
+  BandwidthSampler::CongestionEventSample sample = sampler_.OnCongestionEvent(
+      clock_.Now(),
+      {MakeAckedPacket(6, std::nullopt), MakeAckedPacket(7, std::nullopt)}, {},
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100),
+      QuicBandwidth::Infinite(), round_trip_count_);
+  EXPECT_EQ(0u, sample.extra_acked);
+}
+
+TEST_P(BandwidthSamplerTest, OneBwSamplePerAckLimitsMaxAckHeightBySendRate) {
+  sampler_.SetOneBwSamplePerAck(true);
+  sampler_.SetLimitMaxAckHeightTrackerBySendRate(true);
+
+  // Send packets 1-5 at t = 1.000s and packets 6-7 at t = 1.001s (send_rate of
+  // packet 7 is 6000 packets/s).
+  for (int i = 1; i <= 5; ++i) {
+    SendPacket(i);
+  }
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  SendPacket(6);
+  SendPacket(7);
+
+  // Ack packets 1-5 at t = 1.020s to start an aggregation epoch with 5 packets.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(19));
+  OnCongestionEvent(/*acked_packet_numbers=*/{1, 2, 3, 4, 5},
+                    /*lost_packet_numbers=*/{});
+
+  // Ack packets 6-7 at t = 1.030s (ack_rate <= 233 pkt/s, send_rate = 6000
+  // pkt/s). Using send_rate makes expected bytes over 10ms = 60 pkts >> 5 pkts
+  // (resetting the epoch: extra_acked == 0); ack_rate alone would yield > 0.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(10));
+  bytes_in_flight_ -= 2 * kRegularPacketSize;
+  BandwidthSampler::CongestionEventSample sample = sampler_.OnCongestionEvent(
+      clock_.Now(),
+      {MakeAckedPacket(6, std::nullopt), MakeAckedPacket(7, std::nullopt)}, {},
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100),
+      QuicBandwidth::Infinite(), round_trip_count_);
+  EXPECT_EQ(0u, sample.extra_acked);
+}
+
+TEST_P(BandwidthSamplerTest, OneBwSamplePerAckResetsSendRateOnInfiniteSample) {
+  sampler_.SetOneBwSamplePerAck(true);
+  sampler_.SetLimitMaxAckHeightTrackerBySendRate(true);
+
+  // Send packets 1-5 at t = 1.000s and packet 6 at t = 1.001s (giving packet 6
+  // a finite 5000 pkt/s send_rate).
+  for (int i = 1; i <= 5; ++i) {
+    SendPacket(i);
+  }
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  SendPacket(6);
+
+  // At t = 1.020s, send packet 7 and ack {1..5, 7} (starting an aggregation
+  // epoch of 6 packets and advancing last_acked_packet_sent_time_ to 1.020s),
+  // then send packet 8 at the same timestamp so packet 8 has infinite
+  // send_rate.
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(19));
+  SendPacket(7);
+  OnCongestionEvent(/*acked_packet_numbers=*/{1, 2, 3, 4, 5, 7},
+                    /*lost_packet_numbers=*/{});
+  SendPacket(8);
+
+  // Ack {6, 8} at t = 1.025s. Packet 8's infinite send_rate must reset
+  // max_send_rate to zero instead of keeping packet 6's 5000 pkt/s (which
+  // would reset the aggregation epoch to extra_acked == 0).
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(5));
+  bytes_in_flight_ -= 2 * kRegularPacketSize;
+  BandwidthSampler::CongestionEventSample sample = sampler_.OnCongestionEvent(
+      clock_.Now(),
+      {MakeAckedPacket(6, std::nullopt), MakeAckedPacket(8, std::nullopt)}, {},
+      QuicBandwidth::FromBytesPerSecond(kRegularPacketSize * 100),
+      QuicBandwidth::Infinite(), round_trip_count_);
+  EXPECT_GT(sample.extra_acked, 0u);
+}
+
 }  // namespace test
 }  // namespace quic

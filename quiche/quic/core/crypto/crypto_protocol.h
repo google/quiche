@@ -178,6 +178,8 @@ DEFINE_STATIC_QUIC_TAG(B2RC);  // Disable Reno-coexistence for
 DEFINE_STATIC_QUIC_TAG(BSAO);  // Avoid Overestimation in
                                // Bandwidth Sampler with ack
                                // aggregation
+DEFINE_STATIC_QUIC_TAG(BS1S);  // Generate one bandwidth
+                               // sample per ack event
 DEFINE_STATIC_QUIC_TAG(B2DL);  // Increase inflight_hi based
                                // on delievered, not inflight.
 DEFINE_STATIC_QUIC_TAG(B201);  // DEPRECATED

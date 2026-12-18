@@ -167,6 +167,9 @@ void Bbr3Sender::ApplyConnectionOptions(
   if (ContainsQuicTag(connection_options, kBTSC)) {
     model_.SetClampBandwidthWithReceiveTimestamps(true);
   }
+  if (ContainsQuicTag(connection_options, kBS1S)) {
+    model_.SetOneBwSamplePerAck(true);
+  }
   if (ContainsQuicTag(connection_options, kADP0)) {
     model_.SetEnableAppDrivenPacing(true);
   }

@@ -324,12 +324,29 @@ BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
     if (!sample.rtt.IsZero()) {
       event_sample.sample_rtt = std::min(event_sample.sample_rtt, sample.rtt);
     }
-    if (sample.bandwidth > event_sample.sample_max_bandwidth) {
-      event_sample.sample_max_bandwidth = sample.bandwidth;
-      event_sample.sample_is_app_limited = sample.state_at_send.is_app_limited;
-    }
-    if (!sample.send_rate.IsInfinite()) {
-      max_send_rate = std::max(max_send_rate, sample.send_rate);
+    if (one_bw_sample_per_ack_) {
+      // Use only the newest non-zero sample in this ACK (matching Linux
+      // tcp_rate / draft-ietf-ccwg-bbr) to reduce overestimation. Taking the
+      // max across an aggregated ACK lets earlier packets inflate the sample
+      // via an older (A_0, S_0) spanning a prior burst or an initial pacing
+      // burst's higher send_rate; the newest packet uses the full flight and
+      // is the one carrying a receive timestamp when BTSC truncates them.
+      if (!sample.bandwidth.IsZero()) {
+        event_sample.sample_max_bandwidth = sample.bandwidth;
+        event_sample.sample_is_app_limited =
+            sample.state_at_send.is_app_limited;
+        max_send_rate = sample.send_rate.IsInfinite() ? QuicBandwidth::Zero()
+                                                      : sample.send_rate;
+      }
+    } else {
+      if (sample.bandwidth > event_sample.sample_max_bandwidth) {
+        event_sample.sample_max_bandwidth = sample.bandwidth;
+        event_sample.sample_is_app_limited =
+            sample.state_at_send.is_app_limited;
+      }
+      if (!sample.send_rate.IsInfinite()) {
+        max_send_rate = std::max(max_send_rate, sample.send_rate);
+      }
     }
     const QuicByteCount inflight_sample =
         total_bytes_acked() - last_acked_packet_send_state.total_bytes_acked;

@@ -189,6 +189,11 @@ void Bbr2Sender::ApplyConnectionOptions(
   if (ContainsQuicTag(connection_options, kBTSC)) {
     model_.SetClampBandwidthWithReceiveTimestamps(true);
   }
+  if (GetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack) &&
+      ContainsQuicTag(connection_options, kBS1S)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_bbr_one_bw_sample_per_ack, 2, 2);
+    model_.SetOneBwSamplePerAck(true);
+  }
   if (ContainsQuicTag(connection_options, kADP0)) {
     model_.SetEnableAppDrivenPacing(true);
   }

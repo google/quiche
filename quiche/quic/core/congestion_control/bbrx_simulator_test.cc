@@ -663,6 +663,24 @@ TEST_P(BbrDefaultTopologyTest, SimpleTransferBBRB) {
   EXPECT_APPROX_EQ(params.RTT(), rtt_stats()->min_rtt(), 0.2f);
 }
 
+TEST_P(BbrDefaultTopologyTest, SimpleTransferBS1S) {
+  SetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack, true);
+  SetConnectionOption(kBS1S);
+  DefaultTopologyParams params;
+  CreateNetwork(params);
+
+  // Transfer 12MB.
+  DoSimpleTransfer(12 * 1024 * 1024, QuicTime::Delta::FromSeconds(35));
+  EXPECT_TRUE(Bbr2ModeIsOneOf({Bbr2Mode::PROBE_BW, Bbr2Mode::PROBE_RTT}));
+
+  EXPECT_APPROX_EQ(params.BottleneckBandwidth(),
+                   sender_debug_state().bandwidth_hi, 0.01f);
+
+  EXPECT_LE(sender_loss_rate_in_packets(), 0.05);
+  EXPECT_GE(params.RTT() * 4, rtt_stats()->smoothed_rtt());
+  EXPECT_APPROX_EQ(params.RTT(), rtt_stats()->min_rtt(), 0.2f);
+}
+
 TEST_P(BbrDefaultTopologyTest, SimpleTransferBBR4) {
   SetQuicReloadableFlag(quic_bbr2_extra_acked_window, true);
   SetConnectionOption(kBBR4);
@@ -3179,6 +3197,66 @@ TEST_P(BbrDefaultTopologyTest, ReceiveTimestampsClampingEnabledWithBTSC) {
       sender_, SimulatedNow() + QuicTime::Delta::FromSeconds(1));
   EXPECT_EQ(sender_->BandwidthEstimate(),
             QuicBandwidth::FromBytesPerSecond(1280 * 50));
+}
+
+// Drives `sender` through a burst followed by an aggregated ACK where packet 4
+// has an inflated sample (1280 * 120 B/s) while the newest packet 5 reflects
+// the full flight (1280 * 100 B/s).
+void SendBurstWithAggregatedAck(SendAlgorithmInterface* sender,
+                                QuicTime start_time) {
+  constexpr QuicByteCount kPacketSize = 1280;
+  QuicTime now = start_time;
+
+  sender->OnPacketSent(now, /*bytes_in_flight=*/0, QuicPacketNumber(1),
+                       kPacketSize, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(15);
+  sender->OnPacketSent(now, kPacketSize, QuicPacketNumber(2), kPacketSize,
+                       HAS_RETRANSMITTABLE_DATA);
+  sender->OnCongestionEvent(
+      /*rtt_updated=*/true, 2 * kPacketSize, now,
+      {AckedPacket(QuicPacketNumber(1), kPacketSize, std::nullopt)}, {}, 0, 0);
+
+  sender->OnPacketSent(now, kPacketSize, QuicPacketNumber(3), kPacketSize,
+                       HAS_RETRANSMITTABLE_DATA);
+  sender->OnPacketSent(now, 2 * kPacketSize, QuicPacketNumber(4), kPacketSize,
+                       HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(25);
+  sender->OnPacketSent(now, 3 * kPacketSize, QuicPacketNumber(5), kPacketSize,
+                       HAS_RETRANSMITTABLE_DATA);
+  sender->OnCongestionEvent(
+      /*rtt_updated=*/true, 4 * kPacketSize, now,
+      {AckedPacket(QuicPacketNumber(2), kPacketSize, std::nullopt),
+       AckedPacket(QuicPacketNumber(3), kPacketSize, std::nullopt),
+       AckedPacket(QuicPacketNumber(4), kPacketSize, std::nullopt),
+       AckedPacket(QuicPacketNumber(5), kPacketSize, std::nullopt)},
+      {}, 0, 0);
+}
+
+TEST_P(BbrDefaultTopologyTest, OneBwSamplePerAckDisabledByDefault) {
+  SendBurstWithAggregatedAck(sender_,
+                             SimulatedNow() + QuicTime::Delta::FromSeconds(1));
+  EXPECT_EQ(sender_->BandwidthEstimate(),
+            QuicBandwidth::FromBytesPerSecond(1280 * 120));
+}
+
+TEST_P(BbrDefaultTopologyTest, OneBwSamplePerAckEnabledWithBS1S) {
+  SetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack, true);
+  SetConnectionOption(kBS1S);
+  SendBurstWithAggregatedAck(sender_,
+                             SimulatedNow() + QuicTime::Delta::FromSeconds(1));
+  EXPECT_EQ(sender_->BandwidthEstimate(),
+            QuicBandwidth::FromBytesPerSecond(1280 * 100));
+}
+
+TEST_P(BbrDefaultTopologyTest, OneBwSamplePerAckFlagDisabledWithBS1S) {
+  SetQuicReloadableFlag(quic_bbr_one_bw_sample_per_ack, false);
+  SetConnectionOption(kBS1S);
+  SendBurstWithAggregatedAck(sender_,
+                             SimulatedNow() + QuicTime::Delta::FromSeconds(1));
+  const QuicBandwidth expected =
+      IsBbr3() ? QuicBandwidth::FromBytesPerSecond(1280 * 100)
+               : QuicBandwidth::FromBytesPerSecond(1280 * 120);
+  EXPECT_EQ(sender_->BandwidthEstimate(), expected);
 }
 
 }  // namespace
