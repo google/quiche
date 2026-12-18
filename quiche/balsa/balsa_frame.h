@@ -69,7 +69,8 @@ class QUICHE_EXPORT BalsaFrame : public FramerInterface {
         use_interim_headers_callback_(false),
         parse_truncated_headers_even_when_headers_too_long_(false),
         in_quote_(false),
-        is_escaped_(false) {}
+        is_escaped_(false) {
+  }
 
   ~BalsaFrame() override {}
 

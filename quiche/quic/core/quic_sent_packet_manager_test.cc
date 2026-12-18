@@ -1587,9 +1587,8 @@ TEST_F(QuicSentPacketManagerTest,
       if (remove_obsolete) {
         send_packet(1102);
       } else {
-        // In OSS, BandwidthSampler::OnPacketSent downgrades the
-        // tracked-packet overflow QUIC_BUG to
-        // QUIC_LOG_EVERY_N_SEC(WARNING, 600).
+        // BandwidthSampler::OnPacketSent downgrades the tracked-packet overflow
+        // QUIC_BUG to QUIC_LOG_EVERY_N_SEC(WARNING, 600).
         send_packet(1102);
       }
     }

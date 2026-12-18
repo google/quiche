@@ -2782,8 +2782,8 @@ TEST_P(QuicConnectionTest,
   EXPECT_EQ(connection_.sent_packet_manager().GetSendAlgorithm(),
             unfixed_send_algorithm);
   connection_.SendStreamDataWithString(1, "a", stream_offset++, NO_FIN);
-  // In OSS, BandwidthSampler::OnPacketSent downgrades the tracked-packet
-  // overflow QUIC_BUG to QUIC_LOG_EVERY_N_SEC(WARNING, 600).
+  // BandwidthSampler::OnPacketSent downgrades the tracked-packet overflow
+  // QUIC_BUG to QUIC_LOG_EVERY_N_SEC(WARNING, 600).
   connection_.SendStreamDataWithString(1, "a", stream_offset++, NO_FIN);
 }
 
