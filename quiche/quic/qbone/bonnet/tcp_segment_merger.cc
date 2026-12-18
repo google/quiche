@@ -115,6 +115,8 @@ TcpSegmentMerger::TcpSegmentMerger(WritePacketCallback write_packet,
   QUICHE_DCHECK(write_packet_ != nullptr);
   QUICHE_CHECK_GE(options_.max_segments, 1);
   QUICHE_CHECK_GE(options_.max_flows, 1);
+  QUICHE_CHECK_LE(options_.l2_header_size,
+                  kMaxMergedPacketSize - sizeof(ip6_hdr) - kMaxTcpHeaderSize);
   flows_.resize(options_.max_flows);
   iov_.resize(size_t{1} + static_cast<size_t>(options_.max_segments));
   for (Flow& flow : flows_) {
@@ -199,7 +201,8 @@ bool TcpSegmentMerger::Add(absl::Span<const std::byte> packet) {
     const bool can_append =
         has_room && sequence_number == flow->next_sequence_number &&
         payload_size <= flow->segment_payload_size &&
-        headers_size + flow->payload_size + payload_size <=
+        options_.l2_header_size + headers_size + flow->payload_size +
+                payload_size <=
             kMaxMergedPacketSize &&
         HasMatchingHeaders(flow->segments[0].first(flow->headers_size),
                            packet.first(headers_size));
@@ -369,9 +372,11 @@ void TcpSegmentMerger::WriteFlow(Flow& flow) {
   const virtio_net_hdr vnet_hdr = {
       .flags = VIRTIO_NET_HDR_F_NEEDS_CSUM,
       .gso_type = VIRTIO_NET_HDR_GSO_TCPV6,
-      .hdr_len = static_cast<uint16_t>(flow.headers_size),
+      .hdr_len =
+          static_cast<uint16_t>(options_.l2_header_size + flow.headers_size),
       .gso_size = static_cast<uint16_t>(flow.segment_payload_size),
-      .csum_start = sizeof(ip6_hdr),
+      .csum_start =
+          static_cast<uint16_t>(options_.l2_header_size + sizeof(ip6_hdr)),
       .csum_offset = offsetof(tcphdr, th_sum),
   };
 

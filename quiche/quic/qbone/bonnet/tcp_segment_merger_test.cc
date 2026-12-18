@@ -5,6 +5,7 @@
 #include "quiche/quic/qbone/bonnet/tcp_segment_merger.h"
 
 #include <arpa/inet.h>
+#include <linux/if_ether.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
 #include <netinet/tcp.h>
@@ -34,10 +35,12 @@
 namespace quic::test {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::SizeIs;
 
 constexpr size_t kTcpFlagsOffset = sizeof(ip6_hdr) + 13;
@@ -873,6 +876,91 @@ TEST_F(TcpSegmentMergerTest, RefersToPacketsThatOutliveMerge) {
                   AsBytes(packets[2]).data()));
   EXPECT_THAT(Resegment(writer_.writes()[0]),
               IsOkAndHolds(ElementsAreArray(packets)));
+}
+
+TEST_F(TcpSegmentMergerTest, ShiftsVnetHdrOffsetsForL2Header) {
+  TcpSegmentMerger merger(writer_.Callback(), {.l2_header_size = ETH_HLEN});
+  const TestTcpPacket first = {.options = std::string(8, '\x01')};
+  const std::vector<std::string> packets =
+      SerializeTcpSegments(first, /*count=*/3, /*payload_size=*/1000);
+  for (const std::string& packet : packets) {
+    EXPECT_TRUE(merger.Add(AsBytes(packet)));
+  }
+  merger.Flush();
+
+  ASSERT_THAT(writer_.writes(), SizeIs(1));
+  const Write& merged = writer_.writes()[0];
+  EXPECT_EQ(merged.vnet_hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+  EXPECT_EQ(merged.vnet_hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV6);
+  EXPECT_EQ(merged.vnet_hdr.csum_start, ETH_HLEN + sizeof(ip6_hdr));
+  EXPECT_EQ(merged.vnet_hdr.hdr_len,
+            ETH_HLEN + sizeof(ip6_hdr) + sizeof(tcphdr) + 8);
+  EXPECT_EQ(merged.vnet_hdr.csum_offset, offsetof(tcphdr, th_sum));
+  EXPECT_EQ(merged.vnet_hdr.gso_size, 1000);
+  EXPECT_THAT(SegmentLikeTheKernel(merged.vnet_hdr, merged.packet, ETH_HLEN),
+              IsOkAndHolds(ElementsAreArray(packets)));
+  EXPECT_THAT(Resegment(merged), Not(IsOk()));
+
+  // A single unmerged segment keeps an all-zero virtio_net_hdr.
+  const std::string single =
+      SerializeTcpPacket({.payload = std::string(100, 'z')});
+  EXPECT_TRUE(merger.Add(AsBytes(single)));
+  merger.Flush();
+
+  ASSERT_THAT(writer_.writes(), SizeIs(2));
+  const Write& unmerged = writer_.writes()[1];
+  EXPECT_EQ(unmerged.vnet_hdr.flags, 0);
+  EXPECT_EQ(unmerged.vnet_hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+  EXPECT_EQ(unmerged.vnet_hdr.hdr_len, 0);
+  EXPECT_EQ(unmerged.vnet_hdr.csum_start, 0);
+  EXPECT_THAT(
+      SegmentLikeTheKernel(unmerged.vnet_hdr, unmerged.packet, ETH_HLEN),
+      IsOkAndHolds(ElementsAre(single)));
+}
+
+TEST_F(TcpSegmentMergerTest, CountsL2HeaderSizeTowardMaxMergedPacketSize) {
+  // 40 (IPv6) + 20 (TCP) + 2 * 32731 = 65522 <= 65535 for TUN, whereas adding
+  // ETH_HLEN (14) gives 65536 (one byte over 65535) for TAP.
+  const std::vector<std::string> packets = SerializeTcpSegments(
+      TestTcpPacket(), /*count=*/2, /*payload_size=*/32731);
+
+  EXPECT_TRUE(AddAll(packets));
+  merger_.Flush();
+  ASSERT_THAT(writer_.writes(), SizeIs(1));
+  EXPECT_THAT(Resegment(writer_.writes()[0]),
+              IsOkAndHolds(ElementsAreArray(packets)));
+
+  RecordingWriter tap_writer;
+  TcpSegmentMerger tap_merger(tap_writer.Callback(),
+                              {.l2_header_size = ETH_HLEN});
+  for (const std::string& packet : packets) {
+    EXPECT_TRUE(tap_merger.Add(AsBytes(packet)));
+  }
+  tap_merger.Flush();
+  ASSERT_THAT(tap_writer.writes(), SizeIs(2));
+  EXPECT_THAT(SegmentLikeTheKernel(tap_writer.writes()[0].vnet_hdr,
+                                   tap_writer.writes()[0].packet, ETH_HLEN),
+              IsOkAndHolds(ElementsAre(packets[0])));
+  EXPECT_THAT(SegmentLikeTheKernel(tap_writer.writes()[1].vnet_hdr,
+                                   tap_writer.writes()[1].packet, ETH_HLEN),
+              IsOkAndHolds(ElementsAre(packets[1])));
+
+  // Dropping one payload byte lands at 14 + 40 + 20 + 65461 = 65535 and merges
+  // into a single TAP write.
+  tap_writer.writes().clear();
+  const std::vector<std::string> exact_fit = {
+      packets[0],
+      SerializeTcpPacket(
+          {.sequence_number = 32731, .payload = std::string(32730, 'b')}),
+  };
+  for (const std::string& packet : exact_fit) {
+    EXPECT_TRUE(tap_merger.Add(AsBytes(packet)));
+  }
+  tap_merger.Flush();
+  ASSERT_THAT(tap_writer.writes(), SizeIs(1));
+  EXPECT_THAT(SegmentLikeTheKernel(tap_writer.writes()[0].vnet_hdr,
+                                   tap_writer.writes()[0].packet, ETH_HLEN),
+              IsOkAndHolds(ElementsAreArray(exact_fit)));
 }
 
 // Property-based fuzz tests for TcpSegmentMerger.

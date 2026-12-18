@@ -102,11 +102,15 @@ std::vector<std::string> SerializeTcpSegments(TestTcpPacket first, int count,
 }
 
 absl::StatusOr<std::vector<std::string>> SegmentLikeTheKernel(
-    const virtio_net_hdr& vnet_hdr, absl::string_view packet) {
+    const virtio_net_hdr& vnet_hdr, absl::string_view packet,
+    size_t l2_header_size) {
   if (vnet_hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE) {
-    if (vnet_hdr.flags != 0) {
+    if (vnet_hdr.flags != 0 || vnet_hdr.hdr_len != 0 ||
+        vnet_hdr.csum_start != 0) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "Expected vnet_hdr.flags == 0 for GSO_NONE, got ", vnet_hdr.flags));
+          "Expected zeroed flags/hdr_len/csum_start for GSO_NONE, got flags=",
+          vnet_hdr.flags, " hdr_len=", vnet_hdr.hdr_len,
+          " csum_start=", vnet_hdr.csum_start));
     }
     return std::vector<std::string>{std::string(packet)};
   }
@@ -118,9 +122,10 @@ absl::StatusOr<std::vector<std::string>> SegmentLikeTheKernel(
     return absl::InvalidArgumentError(absl::StrCat(
         "Expected VIRTIO_NET_HDR_F_NEEDS_CSUM, got ", vnet_hdr.flags));
   }
-  if (vnet_hdr.csum_start != sizeof(ip6_hdr)) {
+  const size_t expected_csum_start = l2_header_size + sizeof(ip6_hdr);
+  if (vnet_hdr.csum_start != expected_csum_start) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Expected csum_start == ", sizeof(ip6_hdr), ", got ",
+        absl::StrCat("Expected csum_start == ", expected_csum_start, ", got ",
                      vnet_hdr.csum_start));
   }
   if (vnet_hdr.csum_offset != kChecksumOffset) {
@@ -134,15 +139,21 @@ absl::StatusOr<std::vector<std::string>> SegmentLikeTheKernel(
     return absl::InvalidArgumentError(
         absl::StrCat("Expected gso_size >= 8, got ", vnet_hdr.gso_size));
   }
-  if (packet.size() < vnet_hdr.hdr_len ||
-      vnet_hdr.hdr_len < sizeof(ip6_hdr) + sizeof(tcphdr)) {
+  const size_t min_l3_hdr_len = sizeof(ip6_hdr) + sizeof(tcphdr);
+  if (vnet_hdr.hdr_len < l2_header_size + min_l3_hdr_len) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid hdr_len ", vnet_hdr.hdr_len,
+                     " for l2_header_size ", l2_header_size));
+  }
+  const size_t l3_hdr_len = vnet_hdr.hdr_len - l2_header_size;
+  if (packet.size() < l3_hdr_len) {
     return absl::InvalidArgumentError(
         absl::StrCat("Invalid hdr_len ", vnet_hdr.hdr_len,
                      " for packet of size ", packet.size()));
   }
 
-  const absl::string_view headers = packet.substr(0, vnet_hdr.hdr_len);
-  const absl::string_view payload = packet.substr(vnet_hdr.hdr_len);
+  const absl::string_view headers = packet.substr(0, l3_hdr_len);
+  const absl::string_view payload = packet.substr(l3_hdr_len);
   // More than one segment, or the kernel takes the packet for a single one.
   if (payload.size() <= vnet_hdr.gso_size) {
     return absl::InvalidArgumentError(
@@ -159,10 +170,11 @@ absl::StatusOr<std::vector<std::string>> SegmentLikeTheKernel(
   tcphdr merged_tcp_header;
   memcpy(&merged_tcp_header, headers.data() + sizeof(ip6_hdr),
          sizeof(merged_tcp_header));
-  if (sizeof(ip6_hdr) + merged_tcp_header.doff * 4 != vnet_hdr.hdr_len) {
+  if (sizeof(ip6_hdr) + merged_tcp_header.doff * 4 != l3_hdr_len) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "Expected hdr_len == ", sizeof(ip6_hdr) + merged_tcp_header.doff * 4,
-        ", got ", vnet_hdr.hdr_len));
+        "Expected hdr_len == ",
+        l2_header_size + sizeof(ip6_hdr) + merged_tcp_header.doff * 4, ", got ",
+        vnet_hdr.hdr_len));
   }
 
   // The checksum field must hold the sum of the pseudo-header, which the

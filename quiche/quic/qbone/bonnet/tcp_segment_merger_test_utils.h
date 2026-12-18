@@ -56,13 +56,15 @@ std::string SerializeTcpPacket(const TestTcpPacket& packet);
 std::vector<std::string> SerializeTcpSegments(TestTcpPacket first, int count,
                                               size_t payload_size);
 
-// Cuts `packet`, written to a TUN device behind `vnet_hdr`, into the packets
-// that the kernel would make of it, each with its checksum. With a header for
-// a single segment, that is `packet` itself. Returns an InvalidArgumentError if
-// the header or packet is not what the kernel accepts for a packet of several
-// TCP segments.
+// Cuts `packet` (starting at the IPv6 header), written behind `vnet_hdr` and an
+// optional `l2_header_size`-byte L2 header (e.g., ETH_HLEN for TAP, not present
+// in `packet`), into the packets that the kernel would make of it, each with
+// its checksum. With a header for a single segment, that is `packet` itself.
+// Returns an InvalidArgumentError if the header or packet is not what the
+// kernel accepts for a packet of several TCP segments.
 absl::StatusOr<std::vector<std::string>> SegmentLikeTheKernel(
-    const virtio_net_hdr& vnet_hdr, absl::string_view packet);
+    const virtio_net_hdr& vnet_hdr, absl::string_view packet,
+    size_t l2_header_size = 0);
 
 // Returns a byte view aliasing `packet`.
 absl::Span<const std::byte> AsBytes(

@@ -22,8 +22,8 @@
 
 namespace quic {
 
-// Merges TCP segments into large packets, for a TUN device that was opened with
-// IFF_VNET_HDR.
+// Merges TCP segments into large packets, for a TUN or TAP device that was
+// opened with IFF_VNET_HDR.
 //
 // Only IPv6 TCP segments that carry data are merged, each with the segments
 // that follow it in sequence in the same flow (with at least 8 bytes of data
@@ -41,8 +41,10 @@ namespace quic {
 // Not thread-safe.
 class TcpSegmentMerger {
  public:
-  // Writes one packet to the TUN device. `packet` is one or more segments
-  // merged into a large packet, preceded by `vnet_hdr`. `segments` holds the
+  // Writes one packet to the TUN or TAP device. `packet` is one or more
+  // segments merged into a large IPv6 packet, preceded by `vnet_hdr` (whose
+  // `hdr_len` and `csum_start` include `l2_header_size`, for any L2 header the
+  // caller prepends between `vnet_hdr` and `packet`). `segments` holds the
   // original segments merged into `packet`, in order (aliasing the caller's
   // spans if `Options::packets_outlive_merge` is true, or internal copies
   // otherwise).
@@ -65,6 +67,12 @@ class TcpSegmentMerger {
     // The max number of bytes taken between flushes. A packet that would go
     // over it makes the merger first write all the packets that it holds.
     size_t max_held_bytes = 256 * 1024;
+    // Size in bytes of any L2 header prepended by the caller between `vnet_hdr`
+    // and `packet` (0 for TUN, ETH_HLEN for TAP). Added to `vnet_hdr.hdr_len`
+    // and `vnet_hdr.csum_start` for merged packets, because Linux parses
+    // `virtio_net_hdr` before stripping the Ethernet header on TAP devices.
+    // Single-segment packets keep an all-zero `virtio_net_hdr`.
+    size_t l2_header_size = 0;
   };
 
   TcpSegmentMerger(WritePacketCallback write_packet, const Options& options);
