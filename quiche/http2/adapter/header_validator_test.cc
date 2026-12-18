@@ -824,6 +824,21 @@ TEST(HeaderValidatorTest, InvalidContentLength) {
   EXPECT_THAT(v.content_length(), Optional(42));
 }
 
+TEST(HeaderValidatorTest, ContentLengthIsAllDigits) {
+  HeaderValidator v;
+
+  // Content-Length is 1*DIGIT (RFC 9110 Section 8.6); a sign or surrounding
+  // whitespace makes the field value invalid.
+  for (const absl::string_view value :
+       {"+42", " 42", "42 ", "\t42", "42\t", " 42 ", "4 2"}) {
+    v.StartHeaderBlock();
+    EXPECT_EQ(HeaderValidator::HEADER_FIELD_INVALID,
+              v.ValidateSingleHeader("content-length", value))
+        << "value: [" << absl::CEscape(value) << "]";
+    EXPECT_EQ(v.content_length(), std::nullopt);
+  }
+}
+
 TEST(HeaderValidatorTest, TeHeader) {
   HeaderValidator v;
 
