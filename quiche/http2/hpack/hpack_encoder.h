@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "quiche/http2/hpack/hpack_header_table.h"
 #include "quiche/http2/hpack/hpack_output_stream.h"
 #include "quiche/common/http/http_header_block.h"
@@ -51,6 +52,13 @@ class QUICHE_EXPORT HpackEncoder {
   // Encodes and returns the given header set as a string.
   std::string EncodeHeaderBlock(const quiche::HttpHeaderBlock& header_set);
 
+  // Encodes and returns an ordered list of header fields as a single header
+  // block. As with EncodeHeaderBlock(), pseudo-headers are encoded first, then
+  // the other fields in order, and cookies are crumbled if enabled. Repeated
+  // names are encoded as separate fields, in list order. Values are not split
+  // at \0.
+  std::string EncodeHeaderList(absl::Span<const Representation> headers);
+
   class QUICHE_EXPORT ProgressiveEncoder {
    public:
     virtual ~ProgressiveEncoder() {}
@@ -66,6 +74,11 @@ class QUICHE_EXPORT HpackEncoder {
   // quiche::HttpHeaderBlock and this object.
   std::unique_ptr<ProgressiveEncoder> EncodeHeaderSet(
       const quiche::HttpHeaderBlock& header_set);
+  // Returns a ProgressiveEncoder that encodes `headers` as EncodeHeaderList()
+  // does. It must be outlived by the names and values in `headers` and by this
+  // object.
+  std::unique_ptr<ProgressiveEncoder> EncodeHeaderListProgressively(
+      absl::Span<const Representation> headers);
   // Returns a ProgressiveEncoder which must be outlived by this HpackEncoder.
   // The encoder will not attempt to split any \0-delimited values in
   // |representations|. If such splitting is desired, it must be performed by
@@ -141,6 +154,12 @@ class QUICHE_EXPORT HpackEncoder {
   // Emits the current dynamic table size if the table size was recently
   // updated and we have not yet emitted it (Section 6.3).
   void MaybeEmitTableSize();
+
+  // Splits `headers` into pseudo-headers and other fields, in order, crumbling
+  // cookies if enabled.
+  void SplitHeaderList(absl::Span<const Representation> headers,
+                       Representations* pseudo_headers,
+                       Representations* regular_headers) const;
 
   // Crumbles a cookie header into ";" delimited crumbs.
   static void CookieToCrumbs(const Representation& cookie,

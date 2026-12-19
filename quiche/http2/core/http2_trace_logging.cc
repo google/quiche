@@ -8,6 +8,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "quiche/http2/core/spdy_protocol.h"
 #include "quiche/common/http/http_header_block.h"
 #include "quiche/common/platform/api/quiche_bug_tracker.h"
@@ -59,8 +60,7 @@ auto LogContainer(const T& container, ItemLogger item_logger)
 
 }  // anonymous namespace
 
-#define FORMAT_HEADER_BLOCK(ir) \
-  " header_block=" << LogContainer(ir.header_block(), LogHeaderBlockEntry())
+#define FORMAT_HEADER_BLOCK(ir) LogHeaders(ir)
 
 namespace http2 {
 
@@ -87,6 +87,25 @@ struct LogHeaderBlockEntry {
   void Log(std::ostream& out,
            const HttpHeaderBlock::value_type& entry) const {  // NOLINT
     out << "\"" << entry.first << "\": \"" << entry.second << "\"";
+  }
+};
+
+// Logs the header list of a frame if it has one, else its header block.
+struct LogHeaders {
+  explicit LogHeaders(const spdy::SpdyFrameWithHeaderBlockIR& ir) : ir(ir) {}
+
+  const spdy::SpdyFrameWithHeaderBlockIR& ir;
+
+  friend std::ostream& operator<<(std::ostream& out,
+                                  const LogHeaders& headers) {
+    out << " header_block=";
+    if (headers.ir.has_header_list()) {
+      const absl::Span<const spdy::SpdyFrameWithHeaderBlockIR::HeaderField>
+          list = headers.ir.header_list();
+      return out << LogContainer(list, LogHeaderBlockEntry());
+    }
+    return out << LogContainer(headers.ir.header_block(),
+                               LogHeaderBlockEntry());
   }
 };
 
