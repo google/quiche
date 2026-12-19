@@ -5,13 +5,21 @@
 #ifndef QUICHE_QUIC_CORE_QPACK_QPACK_HEADER_TABLE_H_
 #define QUICHE_QUIC_CORE_QPACK_QPACK_HEADER_TABLE_H_
 
+#include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <variant>
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
 #include "absl/strings/string_view.h"
 #include "quiche/http2/hpack/hpack_entry.h"
 #include "quiche/http2/hpack/hpack_header_table.h"
 #include "quiche/quic/platform/api/quic_export.h"
+#include "quiche/common/platform/api/quiche_logging.h"
 #include "quiche/common/quiche_circular_deque.h"
 
 namespace quic {
@@ -20,10 +28,116 @@ using QpackEntry = spdy::HpackEntry;
 using QpackLookupEntry = spdy::HpackLookupEntry;
 inline constexpr size_t kQpackEntrySizeOverhead = spdy::kHpackEntrySizeOverhead;
 
+// Single-allocation QPACK dynamic table entry storing a compact 16-byte header
+// followed immediately by `name_len_ + value_len_` bytes of raw character data.
+class QUICHE_EXPORT QpackDynamicEntry {
+ public:
+  struct QUICHE_NO_EXPORT Deleter {
+    void operator()(QpackDynamicEntry* entry) const {
+      if (entry != nullptr) {
+        const size_t total_size = entry->AllocatedSize();
+        entry->~QpackDynamicEntry();
+#if defined(__cpp_sized_deallocation)
+        ::operator delete(entry, total_size);
+#else
+        (void)total_size;
+        ::operator delete(entry);
+#endif
+      }
+    }
+  };
+
+  using Ptr = std::unique_ptr<QpackDynamicEntry, Deleter>;
+
+  static Ptr Create(absl::string_view name, absl::string_view value,
+                    uint64_t index);
+
+  QpackDynamicEntry(const QpackDynamicEntry&) = delete;
+  QpackDynamicEntry& operator=(const QpackDynamicEntry&) = delete;
+
+  absl::string_view name() const {
+    return absl::string_view(data(), name_len_);
+  }
+  absl::string_view value() const {
+    return absl::string_view(data() + name_len_, value_len_);
+  }
+  uint64_t index() const { return index_; }
+  size_t Size() const {
+    return static_cast<size_t>(name_len_) + static_cast<size_t>(value_len_) +
+           kQpackEntrySizeOverhead;
+  }
+  size_t AllocatedSize() const {
+    return sizeof(QpackDynamicEntry) + static_cast<size_t>(name_len_) +
+           static_cast<size_t>(value_len_);
+  }
+
+ private:
+  QpackDynamicEntry(uint32_t name_len, uint32_t value_len, uint64_t index)
+      : index_(index), name_len_(name_len), value_len_(value_len) {}
+
+  const char* data() const {
+    return reinterpret_cast<const char*>(this) + sizeof(QpackDynamicEntry);
+  }
+
+  uint64_t index_;
+  uint32_t name_len_;
+  uint32_t value_len_;
+};
+
+static_assert(sizeof(QpackDynamicEntry) == 16,
+              "QpackDynamicEntry header must remain 16 bytes.");
+
 // Encoder needs pointer stability for |dynamic_index_| and
 // |dynamic_name_index_|.  However, it does not need random access.
-using QpackEncoderDynamicTable =
-    quiche::QuicheCircularDeque<std::unique_ptr<QpackEntry>>;
+class QUICHE_NO_EXPORT QpackEncoderDynamicTable {
+ public:
+  using LegacyDeque = quiche::QuicheCircularDeque<std::unique_ptr<QpackEntry>>;
+  using CompactDeque = quiche::QuicheCircularDeque<QpackDynamicEntry::Ptr>;
+  using EntryVariant =
+      std::variant<std::unique_ptr<QpackEntry>, QpackDynamicEntry::Ptr>;
+
+  explicit QpackEncoderDynamicTable(bool use_compact = false) {
+    if (use_compact) {
+      entries_.emplace<CompactDeque>();
+    }
+  }
+
+  bool use_compact() const {
+    return std::holds_alternative<CompactDeque>(entries_);
+  }
+  bool empty() const {
+    return std::visit([](const auto& d) { return d.empty(); }, entries_);
+  }
+  size_t size() const {
+    return std::visit([](const auto& d) { return d.size(); }, entries_);
+  }
+  size_t front_size() const {
+    return std::visit([](const auto& d) { return d.front()->Size(); },
+                      entries_);
+  }
+  void pop_front() {
+    std::visit([](auto& d) { d.pop_front(); }, entries_);
+  }
+  void push_back(EntryVariant entry) {
+    if (use_compact()) {
+      std::get<CompactDeque>(entries_).push_back(
+          std::get<QpackDynamicEntry::Ptr>(std::move(entry)));
+    } else {
+      std::get<LegacyDeque>(entries_).push_back(
+          std::get<std::unique_ptr<QpackEntry>>(std::move(entry)));
+    }
+  }
+
+  const LegacyDeque& legacy_entries() const {
+    return std::get<LegacyDeque>(entries_);
+  }
+  const CompactDeque& compact_entries() const {
+    return std::get<CompactDeque>(entries_);
+  }
+
+ private:
+  std::variant<LegacyDeque, CompactDeque> entries_;
+};
 
 // Decoder needs random access for LookupEntry().
 // However, it does not need pointer stability.
@@ -96,6 +210,8 @@ class QUICHE_EXPORT QpackHeaderTableBase {
   }
 
  protected:
+  explicit QpackHeaderTableBase(DynamicEntryTable dynamic_entries);
+
   // Removes a single entry from the end of the dynamic table, updates
   // |dynamic_table_size_| and |dropped_entry_count_|.
   virtual void RemoveEntryFromEnd();
@@ -140,7 +256,13 @@ class QUICHE_EXPORT QpackHeaderTableBase {
 
 template <typename DynamicEntryTable>
 QpackHeaderTableBase<DynamicEntryTable>::QpackHeaderTableBase()
-    : dynamic_table_size_(0),
+    : QpackHeaderTableBase(DynamicEntryTable()) {}
+
+template <typename DynamicEntryTable>
+QpackHeaderTableBase<DynamicEntryTable>::QpackHeaderTableBase(
+    DynamicEntryTable dynamic_entries)
+    : dynamic_entries_(std::move(dynamic_entries)),
+      dynamic_table_size_(0),
       dynamic_table_capacity_(0),
       maximum_dynamic_table_capacity_(0),
       max_entries_(0),
@@ -155,22 +277,37 @@ bool QpackHeaderTableBase<DynamicEntryTable>::EntryFitsDynamicTableCapacity(
 
 namespace internal {
 
-QUICHE_EXPORT inline size_t GetSize(const QpackEntry& entry) {
+QUICHE_NO_EXPORT inline size_t GetSize(const QpackEntry& entry) {
   return entry.Size();
 }
 
-QUICHE_EXPORT inline size_t GetSize(const std::unique_ptr<QpackEntry>& entry) {
-  return entry->Size();
+QUICHE_NO_EXPORT inline size_t GetSize(
+    const QpackEncoderDynamicTable::EntryVariant& entry) {
+  return std::visit([](const auto& e) { return e->Size(); }, entry);
 }
 
-QUICHE_EXPORT inline std::unique_ptr<QpackEntry> NewEntry(
-    std::string name, std::string value, QpackEncoderDynamicTable& /*t*/) {
-  return std::make_unique<QpackEntry>(std::move(name), std::move(value));
+QUICHE_NO_EXPORT inline size_t GetFrontSize(const QpackDecoderDynamicTable& t) {
+  return t.front().Size();
 }
 
-QUICHE_EXPORT inline QpackEntry NewEntry(std::string name, std::string value,
-                                         QpackDecoderDynamicTable& /*t*/) {
-  return QpackEntry{std::move(name), std::move(value)};
+QUICHE_NO_EXPORT inline size_t GetFrontSize(const QpackEncoderDynamicTable& t) {
+  return t.front_size();
+}
+
+QUICHE_NO_EXPORT inline QpackEncoderDynamicTable::EntryVariant NewEntry(
+    absl::string_view name, absl::string_view value, uint64_t index,
+    QpackEncoderDynamicTable& t) {
+  if (t.use_compact()) {
+    return QpackDynamicEntry::Create(name, value, index);
+  }
+  return std::make_unique<QpackEntry>(std::string(name), std::string(value));
+}
+
+QUICHE_NO_EXPORT inline QpackEntry NewEntry(absl::string_view name,
+                                            absl::string_view value,
+                                            uint64_t /*index*/,
+                                            QpackDecoderDynamicTable& /*t*/) {
+  return QpackEntry{std::string(name), std::string(value)};
 }
 
 }  // namespace internal
@@ -185,8 +322,7 @@ uint64_t QpackHeaderTableBase<DynamicEntryTable>::InsertEntry(
   // Copy name and value before modifying the container, because evicting
   // entries or even inserting a new one might invalidate |name| or |value| if
   // they point to an entry.
-  auto new_entry = internal::NewEntry(std::string(name), std::string(value),
-                                      dynamic_entries_);
+  auto new_entry = internal::NewEntry(name, value, index, dynamic_entries_);
   const size_t entry_size = internal::GetSize(new_entry);
   EvictDownToCapacity(dynamic_table_capacity_ - entry_size);
 
@@ -225,7 +361,7 @@ bool QpackHeaderTableBase<DynamicEntryTable>::SetMaximumDynamicTableCapacity(
 
 template <typename DynamicEntryTable>
 void QpackHeaderTableBase<DynamicEntryTable>::RemoveEntryFromEnd() {
-  const uint64_t entry_size = internal::GetSize(dynamic_entries_.front());
+  const uint64_t entry_size = internal::GetFrontSize(dynamic_entries_);
   QUICHE_DCHECK_GE(dynamic_table_size_, entry_size);
   dynamic_table_size_ -= entry_size;
 
@@ -318,17 +454,81 @@ class QUICHE_EXPORT QpackEncoderHeaderTable
 
   // Dynamic Table
 
-  // An unordered set of QpackEntry pointers with a comparison operator that
-  // only cares about name and value.  This allows fast lookup of the most
-  // recently inserted dynamic entry for a given header name and value pair.
-  // Entries point to entries owned by |QpackHeaderTableBase::dynamic_entries_|.
-  NameValueToEntryMap dynamic_index_;
+  struct QUICHE_NO_EXPORT DynamicEntryNameValueHash {
+    using is_transparent = void;
+    size_t operator()(const QpackDynamicEntry* entry) const {
+      return absl::Hash<QpackLookupEntry>{}(
+          QpackLookupEntry{entry->name(), entry->value()});
+    }
+    size_t operator()(const QpackLookupEntry& entry) const {
+      return absl::Hash<QpackLookupEntry>{}(entry);
+    }
+  };
+  struct QUICHE_NO_EXPORT DynamicEntryNameValueEq {
+    using is_transparent = void;
+    bool operator()(const QpackDynamicEntry* lhs,
+                    const QpackDynamicEntry* rhs) const {
+      return lhs->name() == rhs->name() && lhs->value() == rhs->value();
+    }
+    bool operator()(const QpackDynamicEntry* lhs,
+                    const QpackLookupEntry& rhs) const {
+      return lhs->name() == rhs.name && lhs->value() == rhs.value;
+    }
+    bool operator()(const QpackLookupEntry& lhs,
+                    const QpackDynamicEntry* rhs) const {
+      return lhs.name == rhs->name() && lhs.value == rhs->value();
+    }
+  };
 
-  // An unordered map of QpackEntry pointers keyed off header name.  This allows
-  // fast lookup of the most recently inserted dynamic entry for a given header
-  // name.  Entries point to entries owned by
+  struct QUICHE_NO_EXPORT DynamicEntryNameHash {
+    using is_transparent = void;
+    size_t operator()(const QpackDynamicEntry* entry) const {
+      return absl::Hash<absl::string_view>{}(entry->name());
+    }
+    size_t operator()(absl::string_view name) const {
+      return absl::Hash<absl::string_view>{}(name);
+    }
+  };
+  struct QUICHE_NO_EXPORT DynamicEntryNameEq {
+    using is_transparent = void;
+    bool operator()(const QpackDynamicEntry* lhs,
+                    const QpackDynamicEntry* rhs) const {
+      return lhs->name() == rhs->name();
+    }
+    bool operator()(const QpackDynamicEntry* lhs, absl::string_view rhs) const {
+      return lhs->name() == rhs;
+    }
+    bool operator()(absl::string_view lhs, const QpackDynamicEntry* rhs) const {
+      return lhs == rhs->name();
+    }
+  };
+
+  using CompactDynamicIndexSet =
+      absl::flat_hash_set<const QpackDynamicEntry*, DynamicEntryNameValueHash,
+                          DynamicEntryNameValueEq>;
+  using CompactDynamicNameIndexSet =
+      absl::flat_hash_set<const QpackDynamicEntry*, DynamicEntryNameHash,
+                          DynamicEntryNameEq>;
+
+  struct QUICHE_NO_EXPORT LegacyDynamicIndices {
+    NameValueToEntryMap dynamic_index;
+    NameToEntryMap dynamic_name_index;
+  };
+
+  struct QUICHE_NO_EXPORT CompactDynamicIndices {
+    CompactDynamicIndexSet dynamic_index;
+    CompactDynamicNameIndexSet dynamic_name_index;
+  };
+
+  using DynamicIndicesVariant =
+      std::variant<LegacyDynamicIndices, CompactDynamicIndices>;
+
+  static DynamicIndicesVariant CreateDynamicIndices(bool use_compact);
+
+  // Tracks the most recently inserted dynamic entry for a given header
+  // name+value and header name. Entries point to entries owned by
   // |QpackHeaderTableBase::dynamic_entries_|.
-  NameToEntryMap dynamic_name_index_;
+  DynamicIndicesVariant dynamic_indices_;
 };
 
 class QUICHE_EXPORT QpackDecoderHeaderTable

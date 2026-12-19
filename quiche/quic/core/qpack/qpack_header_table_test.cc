@@ -12,6 +12,7 @@
 #include "absl/strings/string_view.h"
 #include "quiche/http2/hpack/hpack_entry.h"
 #include "quiche/quic/core/qpack/qpack_static_table.h"
+#include "quiche/quic/platform/api/quic_flags.h"
 #include "quiche/quic/platform/api/quic_test.h"
 
 namespace quic {
@@ -414,6 +415,143 @@ TEST_F(QpackEncoderHeaderTableTest, DrainingIndex) {
   EXPECT_EQ(2u, draining_index(0.5));
   // No entry can be referenced if all of the table is draining.
   EXPECT_EQ(4u, draining_index(1.0));
+}
+
+TEST_F(QpackEncoderHeaderTableTest, CompactEntryLayoutAndEmptyStrings) {
+  QpackDynamicEntry::Ptr empty = QpackDynamicEntry::Create("", "", 42);
+  EXPECT_EQ(empty->name(), "");
+  EXPECT_EQ(empty->value(), "");
+  EXPECT_EQ(empty->index(), 42u);
+  EXPECT_EQ(empty->Size(), kQpackEntrySizeOverhead);
+  EXPECT_EQ(empty->AllocatedSize(), sizeof(QpackDynamicEntry));
+
+  constexpr absl::string_view kName = "content-type";
+  constexpr absl::string_view kValue = "text/html";
+  QpackDynamicEntry::Ptr normal = QpackDynamicEntry::Create(kName, kValue, 7);
+  EXPECT_EQ(normal->name(), kName);
+  EXPECT_EQ(normal->value(), kValue);
+  EXPECT_EQ(normal->index(), 7u);
+  EXPECT_EQ(normal->Size(), QpackEntry::Size(kName, kValue));
+  EXPECT_EQ(normal->AllocatedSize(),
+            sizeof(QpackDynamicEntry) + kName.size() + kValue.size());
+}
+
+TEST_F(QpackEncoderHeaderTableTest, CompactAndLegacyDifferentialParity) {
+  SetQuicReloadableFlag(quic_compact_qpack_encoder_header_table, false);
+  QpackEncoderHeaderTable legacy;
+  SetQuicReloadableFlag(quic_compact_qpack_encoder_header_table, true);
+  QpackEncoderHeaderTable compact;
+
+  constexpr uint64_t kCap = 512;
+  ASSERT_TRUE(legacy.SetMaximumDynamicTableCapacity(kCap));
+  ASSERT_TRUE(compact.SetMaximumDynamicTableCapacity(kCap));
+  ASSERT_TRUE(legacy.SetDynamicTableCapacity(kCap));
+  ASSERT_TRUE(compact.SetDynamicTableCapacity(kCap));
+
+  const std::pair<absl::string_view, absl::string_view> kInputs[] = {
+      {"", ""},
+      {"x-empty-val", ""},
+      {"", "empty-name"},
+      {"foo", "bar"},
+      {"foo", "bar"},
+      {"foo", "baz"},
+      {":method", "GET"},
+      {":method", "TRACE"},
+      {"x-long-header-name-exceeding-sso",
+       "a-very-long-header-value-that-definitely-exceeds-sso-threshold-123456"},
+      {"cache-control", "public, max-age=3600"},
+      {"set-cookie", "session=abc123; Path=/; Secure; HttpOnly"},
+      {"foo", "bar"},
+      {"x-custom-1", "val1"},
+      {"x-custom-2", "val2"},
+      {"x-custom-3", "val3"},
+      {"cache-control", "no-store"},
+  };
+
+  auto check_parity = [&]() {
+    EXPECT_EQ(compact.dynamic_table_size(), legacy.dynamic_table_size());
+    EXPECT_EQ(compact.dynamic_table_capacity(),
+              legacy.dynamic_table_capacity());
+    EXPECT_EQ(compact.inserted_entry_count(), legacy.inserted_entry_count());
+    EXPECT_EQ(compact.dropped_entry_count(), legacy.dropped_entry_count());
+    for (float frac : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+      EXPECT_EQ(compact.draining_index(frac), legacy.draining_index(frac));
+    }
+    for (uint64_t idx = legacy.dropped_entry_count();
+         idx <= legacy.inserted_entry_count() + 1; ++idx) {
+      EXPECT_EQ(compact.MaxInsertSizeWithoutEvictingGivenEntry(idx),
+                legacy.MaxInsertSizeWithoutEvictingGivenEntry(idx));
+    }
+    for (const auto& [n, v] : kInputs) {
+      QpackEncoderHeaderTable::MatchResult lm = legacy.FindHeaderField(n, v);
+      QpackEncoderHeaderTable::MatchResult cm = compact.FindHeaderField(n, v);
+      EXPECT_EQ(cm.match_type, lm.match_type);
+      if (lm.match_type != QpackEncoderHeaderTable::MatchType::kNoMatch) {
+        EXPECT_EQ(cm.is_static, lm.is_static);
+        EXPECT_EQ(cm.index, lm.index);
+      }
+      QpackEncoderHeaderTable::MatchResult lnm = legacy.FindHeaderName(n);
+      QpackEncoderHeaderTable::MatchResult cnm = compact.FindHeaderName(n);
+      EXPECT_EQ(cnm.match_type, lnm.match_type);
+      if (lnm.match_type != QpackEncoderHeaderTable::MatchType::kNoMatch) {
+        EXPECT_EQ(cnm.is_static, lnm.is_static);
+        EXPECT_EQ(cnm.index, lnm.index);
+      }
+    }
+  };
+
+  // Run multiple rounds forcing full wraparound and duplicate evictions.
+  for (int round = 0; round < 4; ++round) {
+    for (const auto& [n, v] : kInputs) {
+      uint64_t lidx = legacy.InsertEntry(n, v);
+      uint64_t cidx = compact.InsertEntry(n, v);
+      EXPECT_EQ(cidx, lidx);
+      check_parity();
+    }
+  }
+
+  // Shrink capacity down to half, then to 0, verifying empty cleanup.
+  EXPECT_TRUE(legacy.SetDynamicTableCapacity(200));
+  EXPECT_TRUE(compact.SetDynamicTableCapacity(200));
+  check_parity();
+
+  EXPECT_TRUE(legacy.SetDynamicTableCapacity(0));
+  EXPECT_TRUE(compact.SetDynamicTableCapacity(0));
+  check_parity();
+
+  // Re-expand and insert again after emptying.
+  EXPECT_TRUE(legacy.SetDynamicTableCapacity(kCap));
+  EXPECT_TRUE(compact.SetDynamicTableCapacity(kCap));
+  const uint64_t legacy_reinsert_index =
+      legacy.InsertEntry("after-empty", "works");
+  const uint64_t compact_reinsert_index =
+      compact.InsertEntry("after-empty", "works");
+  EXPECT_EQ(compact_reinsert_index, legacy_reinsert_index);
+  check_parity();
+
+  QpackEncoderHeaderTable::MatchResult legacy_field_match =
+      legacy.FindHeaderField("after-empty", "works");
+  QpackEncoderHeaderTable::MatchResult compact_field_match =
+      compact.FindHeaderField("after-empty", "works");
+  EXPECT_EQ(legacy_field_match.match_type,
+            QpackEncoderHeaderTable::MatchType::kNameAndValue);
+  EXPECT_EQ(compact_field_match.match_type, legacy_field_match.match_type);
+  EXPECT_FALSE(legacy_field_match.is_static);
+  EXPECT_EQ(compact_field_match.is_static, legacy_field_match.is_static);
+  EXPECT_EQ(legacy_field_match.index, legacy_reinsert_index);
+  EXPECT_EQ(compact_field_match.index, legacy_field_match.index);
+
+  QpackEncoderHeaderTable::MatchResult legacy_name_match =
+      legacy.FindHeaderName("after-empty");
+  QpackEncoderHeaderTable::MatchResult compact_name_match =
+      compact.FindHeaderName("after-empty");
+  EXPECT_EQ(legacy_name_match.match_type,
+            QpackEncoderHeaderTable::MatchType::kName);
+  EXPECT_EQ(compact_name_match.match_type, legacy_name_match.match_type);
+  EXPECT_FALSE(legacy_name_match.is_static);
+  EXPECT_EQ(compact_name_match.is_static, legacy_name_match.is_static);
+  EXPECT_EQ(legacy_name_match.index, legacy_reinsert_index);
+  EXPECT_EQ(compact_name_match.index, legacy_name_match.index);
 }
 
 class MockObserver : public QpackDecoderHeaderTable::Observer {
