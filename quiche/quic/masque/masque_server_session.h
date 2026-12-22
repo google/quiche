@@ -119,11 +119,11 @@ class QUIC_NO_EXPORT MasqueServerSession
 
     ~ConnectUdpServerState();
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectUdpServerState(const ConnectUdpServerState&) = delete;
-    ConnectUdpServerState(ConnectUdpServerState&&);
+    ConnectUdpServerState(ConnectUdpServerState&&) = delete;
     ConnectUdpServerState& operator=(const ConnectUdpServerState&) = delete;
-    ConnectUdpServerState& operator=(ConnectUdpServerState&&);
+    ConnectUdpServerState& operator=(ConnectUdpServerState&&) = delete;
 
     QuicSpdyStream* stream() const { return stream_; }
     const QuicSocketAddress& target_server_address() const {
@@ -178,11 +178,11 @@ class QUIC_NO_EXPORT MasqueServerSession
 
     ~ConnectIpServerState();
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectIpServerState(const ConnectIpServerState&) = delete;
-    ConnectIpServerState(ConnectIpServerState&&);
+    ConnectIpServerState(ConnectIpServerState&&) = delete;
     ConnectIpServerState& operator=(const ConnectIpServerState&) = delete;
-    ConnectIpServerState& operator=(ConnectIpServerState&&);
+    ConnectIpServerState& operator=(ConnectIpServerState&&) = delete;
 
     QuicSpdyStream* stream() const { return stream_; }
     QuicUdpSocketFd fd() const { return fd_; }
@@ -223,12 +223,13 @@ class QUIC_NO_EXPORT MasqueServerSession
 
     ~ConnectEthernetServerState();
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectEthernetServerState(const ConnectEthernetServerState&) = delete;
-    ConnectEthernetServerState(ConnectEthernetServerState&&);
+    ConnectEthernetServerState(ConnectEthernetServerState&&) = delete;
     ConnectEthernetServerState& operator=(const ConnectEthernetServerState&) =
         delete;
-    ConnectEthernetServerState& operator=(ConnectEthernetServerState&&);
+    ConnectEthernetServerState& operator=(ConnectEthernetServerState&&) =
+        delete;
 
     QuicSpdyStream* stream() const { return stream_; }
     QuicUdpSocketFd fd() const { return fd_; }
@@ -255,6 +256,8 @@ class QUIC_NO_EXPORT MasqueServerSession
   MasqueServerBackend* masque_server_backend_;  // Unowned.
   QuicEventLoop* event_loop_;                   // Unowned.
   MasqueMode masque_mode_;
+  // Stored in std::list for pointer stability because state elements register
+  // `this` as stream visitors.
   std::list<ConnectUdpServerState> connect_udp_server_states_;
   std::list<ConnectIpServerState> connect_ip_server_states_;
   std::list<ConnectEthernetServerState> connect_ethernet_server_states_;

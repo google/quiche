@@ -1764,14 +1764,6 @@ void QuicSpdyStream::UnregisterHttp3DatagramVisitor() {
   datagram_visitor_ = nullptr;
 }
 
-void QuicSpdyStream::ReplaceHttp3DatagramVisitor(
-    Http3DatagramVisitor* visitor) {
-  QUIC_BUG_IF(h3 datagram unknown move, datagram_visitor_ == nullptr)
-      << "Attempted to move missing datagram visitor on HTTP/3 stream ID "
-      << id();
-  datagram_visitor_ = visitor;
-}
-
 void QuicSpdyStream::RegisterConnectIpVisitor(ConnectIpVisitor* visitor) {
   if (visitor == nullptr) {
     QUIC_BUG(null connect - ip visitor)
@@ -1800,13 +1792,6 @@ void QuicSpdyStream::UnregisterConnectIpVisitor() {
   QUIC_DLOG(INFO) << ENDPOINT
                   << "Unregistering CONNECT-IP visitor for stream ID " << id();
   connect_ip_visitor_ = nullptr;
-}
-
-void QuicSpdyStream::ReplaceConnectIpVisitor(ConnectIpVisitor* visitor) {
-  QUIC_BUG_IF(connect - ip unknown move, connect_ip_visitor_ == nullptr)
-      << "Attempted to move missing CONNECT-IP visitor on HTTP/3 stream ID "
-      << id();
-  connect_ip_visitor_ = visitor;
 }
 
 void QuicSpdyStream::RegisterConnectUdpBindVisitor(
@@ -1841,15 +1826,6 @@ void QuicSpdyStream::UnregisterConnectUdpBindVisitor() {
                   << "Unregistering CONNECT-UDP-BIND visitor for stream ID "
                   << id();
   connect_udp_bind_visitor_ = nullptr;
-}
-
-void QuicSpdyStream::ReplaceConnectUdpBindVisitor(
-    ConnectUdpBindVisitor* visitor) {
-  QUIC_BUG_IF(connect - udp unknown move, connect_udp_bind_visitor_ == nullptr)
-      << "Attempted to move missing CONNECT-UDP-BIND visitor on HTTP/3 stream "
-         "ID "
-      << id();
-  connect_udp_bind_visitor_ = visitor;
 }
 
 void QuicSpdyStream::SetMaxDatagramTimeInQueue(

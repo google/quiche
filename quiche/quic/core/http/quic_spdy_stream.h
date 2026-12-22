@@ -319,14 +319,6 @@ class QUICHE_EXPORT QuicSpdyStream
   // RegisterConnectUdpBindVisitor.
   void UnregisterConnectUdpBindVisitor();
 
-  // Replaces the current CONNECT-UDP-BIND visitor with a different visitor.
-  // Mainly meant to be used by the visitors' move operators.
-  void ReplaceConnectUdpBindVisitor(ConnectUdpBindVisitor* visitor);
-
-  // Replaces the current HTTP/3 datagram visitor with a different visitor.
-  // Mainly meant to be used by the visitors' move operators.
-  void ReplaceHttp3DatagramVisitor(Http3DatagramVisitor* visitor);
-
   // Registers |visitor| to receive CONNECT-IP capsules. |visitor| must be
   // valid until a corresponding call to UnregisterConnectIpVisitor.
   void RegisterConnectIpVisitor(ConnectIpVisitor* visitor);
@@ -334,10 +326,6 @@ class QUICHE_EXPORT QuicSpdyStream
   // Unregisters a CONNECT-IP visitor. Must only be called after a call to
   // RegisterConnectIpVisitor.
   void UnregisterConnectIpVisitor();
-
-  // Replaces the current CONNECT-IP visitor with a different visitor.
-  // Mainly meant to be used by the visitors' move operators.
-  void ReplaceConnectIpVisitor(ConnectIpVisitor* visitor);
 
   // Sets max datagram time in queue.
   void SetMaxDatagramTimeInQueue(QuicTime::Delta max_time_in_queue);

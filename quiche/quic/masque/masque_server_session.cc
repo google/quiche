@@ -531,8 +531,7 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
       close(fd);
       return CreateBackendErrorResponse("500", "Registering TUN socket failed");
     }
-    connect_ip_server_states_.push_back(
-        ConnectIpServerState(client_ip, stream, fd, this));
+    connect_ip_server_states_.emplace_back(client_ip, stream, fd, this);
 
     quiche::HttpHeaderBlock response_headers;
     response_headers[":status"] = "200";
@@ -564,8 +563,7 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
       close(fd);
       return CreateBackendErrorResponse("500", "Registering TAP socket failed");
     }
-    connect_ethernet_server_states_.push_back(
-        ConnectEthernetServerState(stream, fd, this));
+    connect_ethernet_server_states_.emplace_back(stream, fd, this);
 
     quiche::HttpHeaderBlock response_headers;
     response_headers[":status"] = "200";
@@ -678,9 +676,9 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
   QUIC_LOG(INFO) << "Socket created, listening at port "
                  << configured_address.port();
 
-  connect_udp_server_states_.push_back(ConnectUdpServerState(
-      stream, target_server_address, fd_wrapper.extract_fd(), this,
-      /*is_bind = */ has_bind_header));
+  connect_udp_server_states_.emplace_back(stream, target_server_address,
+                                          fd_wrapper.extract_fd(), this,
+                                          /*is_bind=*/has_bind_header);
 
   quiche::HttpHeaderBlock response_headers;
   response_headers[":status"] = "200";
@@ -953,6 +951,7 @@ MasqueServerSession::ConnectUdpServerState::ConnectUdpServerState(
       fd_(fd),
       masque_session_(masque_session),
       is_bind_(is_bind) {
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(fd_, kQuicInvalidSocketFd);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
@@ -963,53 +962,15 @@ MasqueServerSession::ConnectUdpServerState::ConnectUdpServerState(
 
 MasqueServerSession::ConnectUdpServerState::~ConnectUdpServerState() {
   QuicUdpSocketApi socket_api;
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-    if (is_bind_) {
-      stream()->UnregisterConnectUdpBindVisitor();
-    }
-  }
-  if (fd_ == kQuicInvalidSocketFd) {
-    return;
+  stream()->UnregisterHttp3DatagramVisitor();
+  if (is_bind_) {
+    stream()->UnregisterConnectUdpBindVisitor();
   }
   QUIC_DLOG(INFO) << "Closing fd " << fd_;
   if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
     QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
   }
   socket_api.Destroy(fd_);
-}
-
-MasqueServerSession::ConnectUdpServerState::ConnectUdpServerState(
-    MasqueServerSession::ConnectUdpServerState&& other) {
-  fd_ = kQuicInvalidSocketFd;
-  *this = std::move(other);
-}
-
-MasqueServerSession::ConnectUdpServerState&
-MasqueServerSession::ConnectUdpServerState::operator=(
-    MasqueServerSession::ConnectUdpServerState&& other) {
-  if (fd_ != kQuicInvalidSocketFd) {
-    QuicUdpSocketApi socket_api;
-    QUIC_DLOG(INFO) << "Closing fd " << fd_;
-    if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
-      QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
-    }
-    socket_api.Destroy(fd_);
-  }
-  stream_ = other.stream_;
-  other.stream_ = nullptr;
-  target_server_address_ = other.target_server_address_;
-  fd_ = other.fd_;
-  masque_session_ = other.masque_session_;
-  other.fd_ = kQuicInvalidSocketFd;
-  is_bind_ = other.is_bind_;
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-    if (is_bind_) {
-      stream()->ReplaceConnectUdpBindVisitor(this);
-    }
-  }
-  return *this;
 }
 
 void MasqueServerSession::ConnectUdpServerState::OnHttp3Datagram(
@@ -1134,6 +1095,7 @@ MasqueServerSession::ConnectIpServerState::ConnectIpServerState(
       fd_(fd),
       masque_session_(masque_session) {
   QUICHE_DCHECK(client_ip_.IsIPv4());
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(fd_, kQuicInvalidSocketFd);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
@@ -1141,49 +1103,14 @@ MasqueServerSession::ConnectIpServerState::ConnectIpServerState(
 }
 
 MasqueServerSession::ConnectIpServerState::~ConnectIpServerState() {
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-    stream()->UnregisterConnectIpVisitor();
-  }
-  if (fd_ == kQuicInvalidSocketFd) {
-    return;
-  }
+  stream()->UnregisterHttp3DatagramVisitor();
+  stream()->UnregisterConnectIpVisitor();
   QuicUdpSocketApi socket_api;
   QUIC_DLOG(INFO) << "Closing fd " << fd_;
   if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
     QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
   }
   socket_api.Destroy(fd_);
-}
-
-MasqueServerSession::ConnectIpServerState::ConnectIpServerState(
-    MasqueServerSession::ConnectIpServerState&& other) {
-  fd_ = kQuicInvalidSocketFd;
-  *this = std::move(other);
-}
-
-MasqueServerSession::ConnectIpServerState&
-MasqueServerSession::ConnectIpServerState::operator=(
-    MasqueServerSession::ConnectIpServerState&& other) {
-  if (fd_ != kQuicInvalidSocketFd) {
-    QuicUdpSocketApi socket_api;
-    QUIC_DLOG(INFO) << "Closing fd " << fd_;
-    if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
-      QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
-    }
-    socket_api.Destroy(fd_);
-  }
-  client_ip_ = other.client_ip_;
-  stream_ = other.stream_;
-  other.stream_ = nullptr;
-  fd_ = other.fd_;
-  masque_session_ = other.masque_session_;
-  other.fd_ = kQuicInvalidSocketFd;
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-    stream()->ReplaceConnectIpVisitor(this);
-  }
-  return *this;
 }
 
 void MasqueServerSession::ConnectIpServerState::OnHttp3Datagram(
@@ -1307,52 +1234,20 @@ MasqueServerSession::ConnectEthernetServerState::ConnectEthernetServerState(
     QuicSpdyStream* stream, QuicUdpSocketFd fd,
     MasqueServerSession* masque_session)
     : stream_(stream), fd_(fd), masque_session_(masque_session) {
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(fd_, kQuicInvalidSocketFd);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
 }
 
 MasqueServerSession::ConnectEthernetServerState::~ConnectEthernetServerState() {
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-  }
-  if (fd_ == kQuicInvalidSocketFd) {
-    return;
-  }
+  stream()->UnregisterHttp3DatagramVisitor();
   QuicUdpSocketApi socket_api;
   QUIC_DLOG(INFO) << "Closing fd " << fd_;
   if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
     QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
   }
   socket_api.Destroy(fd_);
-}
-
-MasqueServerSession::ConnectEthernetServerState::ConnectEthernetServerState(
-    MasqueServerSession::ConnectEthernetServerState&& other) {
-  fd_ = kQuicInvalidSocketFd;
-  *this = std::move(other);
-}
-
-MasqueServerSession::ConnectEthernetServerState&
-MasqueServerSession::ConnectEthernetServerState::operator=(
-    MasqueServerSession::ConnectEthernetServerState&& other) {
-  if (fd_ != kQuicInvalidSocketFd) {
-    QuicUdpSocketApi socket_api;
-    QUIC_DLOG(INFO) << "Closing fd " << fd_;
-    if (!masque_session_->event_loop()->UnregisterSocket(fd_)) {
-      QUIC_DLOG(ERROR) << "Failed to unregister FD " << fd_;
-    }
-    socket_api.Destroy(fd_);
-  }
-  stream_ = other.stream_;
-  other.stream_ = nullptr;
-  fd_ = other.fd_;
-  masque_session_ = other.masque_session_;
-  other.fd_ = kQuicInvalidSocketFd;
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-  }
-  return *this;
 }
 
 void MasqueServerSession::ConnectEthernetServerState::OnHttp3Datagram(

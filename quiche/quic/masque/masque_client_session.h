@@ -237,11 +237,11 @@ class QUIC_NO_EXPORT MasqueClientSession : public QuicSpdyClientSession,
     void set_is_bind(bool is_bind) { is_bind_ = is_bind; }
     bool is_bind() const { return is_bind_; }
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectUdpClientState(const ConnectUdpClientState&) = delete;
-    ConnectUdpClientState(ConnectUdpClientState&&);
+    ConnectUdpClientState(ConnectUdpClientState&&) = delete;
     ConnectUdpClientState& operator=(const ConnectUdpClientState&) = delete;
-    ConnectUdpClientState& operator=(ConnectUdpClientState&&);
+    ConnectUdpClientState& operator=(ConnectUdpClientState&&) = delete;
 
     QuicSpdyClientStream* stream() const { return stream_; }
     EncapsulatedClientSession* encapsulated_client_session() const {
@@ -303,11 +303,11 @@ class QUIC_NO_EXPORT MasqueClientSession : public QuicSpdyClientSession,
 
     ~ConnectIpClientState();
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectIpClientState(const ConnectIpClientState&) = delete;
-    ConnectIpClientState(ConnectIpClientState&&);
+    ConnectIpClientState(ConnectIpClientState&&) = delete;
     ConnectIpClientState& operator=(const ConnectIpClientState&) = delete;
-    ConnectIpClientState& operator=(ConnectIpClientState&&);
+    ConnectIpClientState& operator=(ConnectIpClientState&&) = delete;
 
     QuicSpdyClientStream* stream() const { return stream_; }
     EncapsulatedIpSession* encapsulated_ip_session() const {
@@ -348,12 +348,13 @@ class QUIC_NO_EXPORT MasqueClientSession : public QuicSpdyClientSession,
 
     ~ConnectEthernetClientState();
 
-    // Disallow copy but allow move.
+    // Disallow copy and move.
     ConnectEthernetClientState(const ConnectEthernetClientState&) = delete;
-    ConnectEthernetClientState(ConnectEthernetClientState&&);
+    ConnectEthernetClientState(ConnectEthernetClientState&&) = delete;
     ConnectEthernetClientState& operator=(const ConnectEthernetClientState&) =
         delete;
-    ConnectEthernetClientState& operator=(ConnectEthernetClientState&&);
+    ConnectEthernetClientState& operator=(ConnectEthernetClientState&&) =
+        delete;
 
     QuicSpdyClientStream* stream() const { return stream_; }
     EncapsulatedEthernetSession* encapsulated_ethernet_session() const {
@@ -403,6 +404,8 @@ class QUIC_NO_EXPORT MasqueClientSession : public QuicSpdyClientSession,
   std::string concealed_auth_key_id_;
   std::string concealed_auth_private_key_;
   std::string concealed_auth_public_key_;
+  // Stored in std::list for pointer stability: state elements register `this`
+  // as stream visitors and raw pointers to them are returned to callers.
   std::list<ConnectUdpClientState> connect_udp_client_states_;
   bool bind_use_uncompressed_context_ = false;
   std::list<ConnectIpClientState> connect_ip_client_states_;

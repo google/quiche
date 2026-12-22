@@ -221,13 +221,13 @@ MasqueClientSession::GetOrCreateConnectUdpClientState(
     return nullptr;
   }
 
-  connect_udp_client_states_.push_back(ConnectUdpClientState(
-      stream, encapsulated_client_session, this, target_server_address));
+  ConnectUdpClientState& state = connect_udp_client_states_.emplace_back(
+      stream, encapsulated_client_session, this, target_server_address);
   if (IsBind()) {
     QUIC_DLOG(INFO) << "Creating bind state";
-    connect_udp_client_states_.back().set_is_bind(true);
+    state.set_is_bind(true);
   }
-  return &connect_udp_client_states_.back();
+  return &state;
 }
 
 const MasqueClientSession::ConnectIpClientState*
@@ -273,9 +273,8 @@ MasqueClientSession::GetOrCreateConnectIpClientState(
     return nullptr;
   }
 
-  connect_ip_client_states_.push_back(
-      ConnectIpClientState(stream, encapsulated_ip_session, this));
-  return &connect_ip_client_states_.back();
+  return &connect_ip_client_states_.emplace_back(stream,
+                                                 encapsulated_ip_session, this);
 }
 
 const MasqueClientSession::ConnectEthernetClientState*
@@ -324,9 +323,8 @@ MasqueClientSession::GetOrCreateConnectEthernetClientState(
     return nullptr;
   }
 
-  connect_ethernet_client_states_.push_back(
-      ConnectEthernetClientState(stream, encapsulated_ethernet_session, this));
-  return &connect_ethernet_client_states_.back();
+  return &connect_ethernet_client_states_.emplace_back(
+      stream, encapsulated_ethernet_session, this);
 }
 
 void MasqueClientSession::SendIpPacket(
@@ -615,6 +613,7 @@ MasqueClientSession::ConnectUdpClientState::ConnectUdpClientState(
       encapsulated_client_session_(encapsulated_client_session),
       masque_session_(masque_session),
       target_server_address_(target_server_address) {
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
   if (masque_session->IsBind()) {
@@ -623,36 +622,10 @@ MasqueClientSession::ConnectUdpClientState::ConnectUdpClientState(
 }
 
 MasqueClientSession::ConnectUdpClientState::~ConnectUdpClientState() {
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-    if (masque_session_->IsBind()) {
-      this->stream()->UnregisterConnectUdpBindVisitor();
-    }
+  stream()->UnregisterHttp3DatagramVisitor();
+  if (masque_session_->IsBind()) {
+    this->stream()->UnregisterConnectUdpBindVisitor();
   }
-}
-
-MasqueClientSession::ConnectUdpClientState::ConnectUdpClientState(
-    MasqueClientSession::ConnectUdpClientState&& other) {
-  *this = std::move(other);
-}
-
-MasqueClientSession::ConnectUdpClientState&
-MasqueClientSession::ConnectUdpClientState::operator=(
-    MasqueClientSession::ConnectUdpClientState&& other) {
-  stream_ = other.stream_;
-  encapsulated_client_session_ = other.encapsulated_client_session_;
-  masque_session_ = other.masque_session_;
-  target_server_address_ = other.target_server_address_;
-  other.stream_ = nullptr;
-  other.is_bind_ = is_bind_;
-  other.bind_context_ip_map_ = std::move(bind_context_ip_map_);
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-    if (masque_session_->IsBind()) {
-      stream()->ReplaceConnectUdpBindVisitor(this);
-    }
-  }
-  return *this;
 }
 
 void MasqueClientSession::ConnectUdpClientState::OnHttp3Datagram(
@@ -902,35 +875,15 @@ MasqueClientSession::ConnectIpClientState::ConnectIpClientState(
     : stream_(stream),
       encapsulated_ip_session_(encapsulated_ip_session),
       masque_session_(masque_session) {
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
   this->stream()->RegisterConnectIpVisitor(this);
 }
 
 MasqueClientSession::ConnectIpClientState::~ConnectIpClientState() {
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-    stream()->UnregisterConnectIpVisitor();
-  }
-}
-
-MasqueClientSession::ConnectIpClientState::ConnectIpClientState(
-    MasqueClientSession::ConnectIpClientState&& other) {
-  *this = std::move(other);
-}
-
-MasqueClientSession::ConnectIpClientState&
-MasqueClientSession::ConnectIpClientState::operator=(
-    MasqueClientSession::ConnectIpClientState&& other) {
-  stream_ = other.stream_;
-  encapsulated_ip_session_ = other.encapsulated_ip_session_;
-  masque_session_ = other.masque_session_;
-  other.stream_ = nullptr;
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-    stream()->ReplaceConnectIpVisitor(this);
-  }
-  return *this;
+  stream()->UnregisterHttp3DatagramVisitor();
+  stream()->UnregisterConnectIpVisitor();
 }
 
 void MasqueClientSession::ConnectIpClientState::OnHttp3Datagram(
@@ -998,32 +951,13 @@ MasqueClientSession::ConnectEthernetClientState::ConnectEthernetClientState(
     : stream_(stream),
       encapsulated_ethernet_session_(encapsulated_ethernet_session),
       masque_session_(masque_session) {
+  QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
   this->stream()->RegisterHttp3DatagramVisitor(this);
 }
 
 MasqueClientSession::ConnectEthernetClientState::~ConnectEthernetClientState() {
-  if (stream() != nullptr) {
-    stream()->UnregisterHttp3DatagramVisitor();
-  }
-}
-
-MasqueClientSession::ConnectEthernetClientState::ConnectEthernetClientState(
-    MasqueClientSession::ConnectEthernetClientState&& other) {
-  *this = std::move(other);
-}
-
-MasqueClientSession::ConnectEthernetClientState&
-MasqueClientSession::ConnectEthernetClientState::operator=(
-    MasqueClientSession::ConnectEthernetClientState&& other) {
-  stream_ = other.stream_;
-  encapsulated_ethernet_session_ = other.encapsulated_ethernet_session_;
-  masque_session_ = other.masque_session_;
-  other.stream_ = nullptr;
-  if (stream() != nullptr) {
-    stream()->ReplaceHttp3DatagramVisitor(this);
-  }
-  return *this;
+  stream()->UnregisterHttp3DatagramVisitor();
 }
 
 void MasqueClientSession::ConnectEthernetClientState::OnHttp3Datagram(
