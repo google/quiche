@@ -220,6 +220,14 @@ struct QUICHE_EXPORT TransportParameters {
   // the sender accepts. See draft-ietf-quic-datagram.
   IntegerParameter max_datagram_frame_size;
 
+  // Maximum number of receive timestamps to request in ACK_RECEIVE_TIMESTAMPS
+  // frames. See draft-ietf-quic-receive-ts-04.
+  IntegerParameter max_receive_timestamps_per_ack;
+
+  // Exponent used to encode and decode receive timestamp deltas in
+  // ACK_RECEIVE_TIMESTAMPS frames. See draft-ietf-quic-receive-ts-04.
+  IntegerParameter receive_timestamps_exponent;
+
   // If true, indicates support for draft-ietf-scone-protocol-04.
   bool scone_supported;
 
@@ -266,14 +274,15 @@ QUICHE_EXPORT bool SerializeTransportParameters(const TransportParameters& in,
 // Parses bytes from the quic_transport_parameters TLS extension and writes the
 // parsed parameters into |*out|. Input is read from |in| for |in_len| bytes.
 // |perspective| indicates whether the input came from a client or a server.
+// If |parse_receive_timestamps| is false, draft-ietf-quic-receive-ts-04
+// parameters are ignored.
 // This method returns true if the input was successfully parsed.
 // On failure, this method will write a human-readable error message to
 // |error_details|.
-QUICHE_EXPORT bool ParseTransportParameters(ParsedQuicVersion version,
-                                            Perspective perspective,
-                                            const uint8_t* in, size_t in_len,
-                                            TransportParameters* out,
-                                            std::string* error_details);
+QUICHE_EXPORT bool ParseTransportParameters(
+    ParsedQuicVersion version, Perspective perspective, const uint8_t* in,
+    size_t in_len, TransportParameters* out, std::string* error_details,
+    bool parse_receive_timestamps = false);
 
 // Serializes |in| and |application_data| in a deterministic format so that
 // multiple calls to SerializeTransportParametersForTicket with the same inputs

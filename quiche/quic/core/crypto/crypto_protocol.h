@@ -204,6 +204,14 @@ DEFINE_STATIC_QUIC_TAG(B3NP);  // For BBRv3, disable precautionary
                                // bandwidth probing.
 DEFINE_STATIC_QUIC_TAG(BTSC);  // Clamp BBR bandwidth samples using QUIC
                                // receive timestamps.
+DEFINE_STATIC_QUIC_TAG(RTSQ);  // Negotiate QUIC receive timestamps using
+                               // QuicClock only.
+DEFINE_STATIC_QUIC_TAG(RTSK);  // Negotiate QUIC receive timestamps using
+                               // kernel timestamps only.
+DEFINE_STATIC_QUIC_TAG(RTSF);  // Negotiate QUIC receive timestamps using
+                               // kernel timestamps with QuicClock fallback.
+DEFINE_STATIC_QUIC_TAG(RTS1);  // Limit negotiated QUIC receive timestamps per
+                               // ACK to 1 when combined with RTS[QKF].
 DEFINE_STATIC_QUIC_TAG(NTLP);  // No tail loss probe
 DEFINE_STATIC_QUIC_TAG(1TLP);  // 1 tail loss probe
 DEFINE_STATIC_QUIC_TAG(1RTO);  // Send 1 packet upon RTO

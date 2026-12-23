@@ -189,6 +189,7 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
           ? kernel_receive_timestamp
           : receipt_time;
   if (!IsValidReceiveTimestamp(timestamp)) {
+    QUIC_CODE_COUNT(quic_receive_timestamp_invalid);
     QUIC_DLOG(WARNING) << "Invalid receive timestamp ("
                        << receive_timestamp_source_
                        << "): " << timestamp.ToDebuggingValue();
@@ -197,6 +198,7 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
   std::optional<QuicReceiveTime> receive_time =
       QuicReceiveTime::FromLocalTime(timestamp, receive_timestamp_basis_);
   if (!receive_time.has_value()) {
+    QUIC_CODE_COUNT(quic_receive_timestamp_before_basis);
     QUIC_DLOG(WARNING) << "Receive time (" << receive_timestamp_source_
                        << ") earlier than timestamp basis: "
                        << timestamp.ToDebuggingValue() << " < "
@@ -205,6 +207,7 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
   }
 
   if (receive_time->raw_value() > kMaxOutgoingReceiveTimestamp) {
+    QUIC_CODE_COUNT(quic_receive_timestamp_exceeds_max);
     QUIC_DLOG(WARNING) << "Receive time exceeds maximum representable delta: "
                        << receive_time->ToDebuggingValue() << " > "
                        << kMaxOutgoingReceiveTimestamp.ToMicroseconds();
@@ -214,6 +217,7 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
       ack_frame_.received_packet_times.back().second > *receive_time) {
     // The QUIC framer can only serialize timestamps if they are provided in
     // the receive time order.
+    QUIC_CODE_COUNT(quic_receive_timestamp_went_backwards);
     QUIC_DLOG(WARNING)
         << "Receive time went backwards from: "
         << ack_frame_.received_packet_times.back().second.ToDebuggingValue()
@@ -231,6 +235,7 @@ void QuicReceivedPacketManager::MaybeRecordReceiveTimestamp(
   }
   ack_frame_.received_packet_times.push_back(
       std::make_pair(packet_number, *receive_time));
+  QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 4, 8);
 }
 
 bool QuicReceivedPacketManager::MaybeInitializeReceiveTimestampSource(
@@ -241,6 +246,7 @@ bool QuicReceivedPacketManager::MaybeInitializeReceiveTimestampSource(
   switch (receive_timestamp_source_policy_) {
     case QuicReceiveTimestampSourcePolicy::kDefaultClockOnly:
       if (!IsValidReceiveTimestamp(receipt_time)) {
+        QUIC_CODE_COUNT(quic_receive_timestamp_invalid_initial_clock);
         QUIC_DLOG(WARNING) << "Invalid receive timestamp: "
                            << receipt_time.ToDebuggingValue();
         return false;
@@ -249,6 +255,7 @@ bool QuicReceivedPacketManager::MaybeInitializeReceiveTimestampSource(
       break;
     case QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly:
       if (!IsValidReceiveTimestamp(kernel_receive_timestamp)) {
+        QUIC_CODE_COUNT(quic_receive_timestamp_missing_kernel_source);
         QUIC_DLOG(WARNING) << "Missing or invalid kernel receive timestamp: "
                            << kernel_receive_timestamp.ToDebuggingValue();
         return false;
@@ -260,8 +267,10 @@ bool QuicReceivedPacketManager::MaybeInitializeReceiveTimestampSource(
         receive_timestamp_source_ =
             QuicReceiveTimestampSource::kKernelTimestamp;
       } else if (IsValidReceiveTimestamp(receipt_time)) {
+        QUIC_CODE_COUNT(quic_receive_timestamp_fallback_to_default_clock);
         receive_timestamp_source_ = QuicReceiveTimestampSource::kDefaultClock;
       } else {
+        QUIC_CODE_COUNT(quic_receive_timestamp_invalid_initial_clock);
         QUIC_DLOG(WARNING) << "Invalid receive timestamps (default: "
                            << receipt_time.ToDebuggingValue() << ", kernel: "
                            << kernel_receive_timestamp.ToDebuggingValue()

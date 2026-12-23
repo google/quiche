@@ -202,6 +202,16 @@ TEST_P(TransportParametersTest, Comparator) {
   EXPECT_TRUE(orig_params == new_params);
   EXPECT_FALSE(orig_params != new_params);
 
+  orig_params.max_receive_timestamps_per_ack.set_value(20);
+  EXPECT_NE(orig_params, new_params);
+  new_params.max_receive_timestamps_per_ack.set_value(20);
+  EXPECT_EQ(orig_params, new_params);
+
+  orig_params.receive_timestamps_exponent.set_value(6);
+  EXPECT_NE(orig_params, new_params);
+  new_params.receive_timestamps_exponent.set_value(6);
+  EXPECT_EQ(orig_params, new_params);
+
   // Test comparison on PreferredAddress
   orig_params.preferred_address = CreateFakePreferredAddress();
   EXPECT_NE(orig_params, new_params);
@@ -270,6 +280,8 @@ TEST_P(TransportParametersTest, CopyConstructor) {
   orig_params.initial_source_connection_id =
       CreateFakeInitialSourceConnectionId();
   orig_params.retry_source_connection_id = CreateFakeRetrySourceConnectionId();
+  orig_params.max_receive_timestamps_per_ack.set_value(20);
+  orig_params.receive_timestamps_exponent.set_value(6);
   orig_params.initial_round_trip_time_us.set_value(kFakeInitialRoundTripTime);
   orig_params.discard_length = 2000;
   std::string google_handshake_message;
@@ -365,6 +377,8 @@ TEST_P(TransportParametersTest, RoundTripServer) {
   orig_params.initial_source_connection_id =
       CreateFakeInitialSourceConnectionId();
   orig_params.retry_source_connection_id = CreateFakeRetrySourceConnectionId();
+  orig_params.max_receive_timestamps_per_ack.set_value(20);
+  orig_params.receive_timestamps_exponent.set_value(6);
   orig_params.google_connection_options = CreateFakeGoogleConnectionOptions();
 
   std::vector<uint8_t> serialized;
@@ -374,7 +388,8 @@ TEST_P(TransportParametersTest, RoundTripServer) {
   std::string error_details;
   ASSERT_TRUE(ParseTransportParameters(version_, Perspective::IS_SERVER,
                                        serialized.data(), serialized.size(),
-                                       &new_params, &error_details))
+                                       &new_params, &error_details,
+                                       /*parse_receive_timestamps=*/true))
       << error_details;
   EXPECT_TRUE(error_details.empty());
   RemoveGreaseParameters(&new_params);
@@ -854,6 +869,14 @@ TEST_P(TransportParametersTest, ParseServerParams) {
       0x01, 0x23, 0x45, 0x67,  // chosen version
       0x01, 0x23, 0x45, 0x67,  // other version 1
       0x89, 0xab, 0xcd, 0xef,  // other version 2
+      // max_receive_timestamps_per_ack (0x1fed5311)
+      0x9f, 0xed, 0x53, 0x11,  // parameter id
+      0x01,  // length
+      0x14,  // value (20)
+      // receive_timestamps_exponent (0x1fed5312)
+      0x9f, 0xed, 0x53, 0x12,  // parameter id
+      0x01,  // length
+      0x06,  // value (6)
   };
   // clang-format on
   const uint8_t* server_params =
@@ -863,7 +886,8 @@ TEST_P(TransportParametersTest, ParseServerParams) {
   std::string error_details;
   ASSERT_TRUE(ParseTransportParameters(version_, Perspective::IS_SERVER,
                                        server_params, server_params_length,
-                                       &new_params, &error_details))
+                                       &new_params, &error_details,
+                                       /*parse_receive_timestamps=*/true))
       << error_details;
   EXPECT_TRUE(error_details.empty());
   EXPECT_EQ(Perspective::IS_SERVER, new_params.perspective);
@@ -914,6 +938,8 @@ TEST_P(TransportParametersTest, ParseServerParams) {
   ASSERT_TRUE(new_params.google_connection_options.has_value());
   EXPECT_EQ(CreateFakeGoogleConnectionOptions(),
             new_params.google_connection_options.value());
+  EXPECT_EQ(20u, new_params.max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(6u, new_params.receive_timestamps_exponent.value());
 }
 
 TEST_P(TransportParametersTest, ParseServerParametersRepeated) {
@@ -1127,6 +1153,176 @@ TEST_P(TransportParametersTest, ServerCannotSendDebuggingSni) {
       "debugging_sni");
 }
 
+TEST_P(TransportParametersTest, RoundTripClientReceiveTimestamps) {
+  TransportParameters orig_params;
+  orig_params.perspective = Perspective::IS_CLIENT;
+  orig_params.max_receive_timestamps_per_ack.set_value(20);
+  orig_params.receive_timestamps_exponent.set_value(6);
+
+  std::vector<uint8_t> serialized;
+  ASSERT_TRUE(SerializeTransportParameters(orig_params, &serialized));
+
+  TransportParameters new_params;
+  std::string error_details;
+  ASSERT_TRUE(ParseTransportParameters(version_, Perspective::IS_CLIENT,
+                                       serialized.data(), serialized.size(),
+                                       &new_params, &error_details,
+                                       /*parse_receive_timestamps=*/true))
+      << error_details;
+  EXPECT_TRUE(error_details.empty());
+  RemoveGreaseParameters(&new_params);
+  EXPECT_EQ(new_params, orig_params);
+  EXPECT_EQ(20u, new_params.max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(6u, new_params.receive_timestamps_exponent.value());
+}
+
+TEST_P(TransportParametersTest,
+       ParseReceiveTimestampsDisabledIgnoresParameters) {
+  // Include an out-of-range receive_timestamps_exponent (25) alongside
+  // max_receive_timestamps_per_ack (20) to verify these parameters are
+  // completely ignored when parse_receive_timestamps is false.
+  const uint8_t kClientParams[] = {
+      // max_receive_timestamps_per_ack (0x1fed5311) = 20
+      0x9f,
+      0xed,
+      0x53,
+      0x11,
+      0x01,
+      0x14,
+      // receive_timestamps_exponent (0x1fed5312) = 25
+      0x9f,
+      0xed,
+      0x53,
+      0x12,
+      0x01,
+      0x19,
+  };
+  TransportParameters parsed;
+  std::string error_details;
+  ASSERT_TRUE(ParseTransportParameters(
+      version_, Perspective::IS_CLIENT, kClientParams, std::size(kClientParams),
+      &parsed, &error_details, /*parse_receive_timestamps=*/false))
+      << error_details;
+  EXPECT_EQ(0u, parsed.max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(0u, parsed.receive_timestamps_exponent.value());
+  EXPECT_FALSE(parsed.custom_parameters.contains(
+      static_cast<TransportParameters::TransportParameterId>(0x1fed5311)));
+  EXPECT_FALSE(parsed.custom_parameters.contains(
+      static_cast<TransportParameters::TransportParameterId>(0x1fed5312)));
+  EXPECT_TRUE(parsed.AreValid(&error_details)) << error_details;
+
+  // Duplicate 0x1fed5311 and 0x1fed5312 are still rejected when ignored.
+  const uint8_t kDuplicateMaxTimestamps[] = {
+      0x9f, 0xed, 0x53, 0x11, 0x01, 0x14, 0x9f, 0xed, 0x53, 0x11, 0x01, 0x14,
+  };
+  {
+    TransportParameters duplicate_parsed;
+    std::string duplicate_error;
+    EXPECT_FALSE(ParseTransportParameters(
+        version_, Perspective::IS_CLIENT, kDuplicateMaxTimestamps,
+        std::size(kDuplicateMaxTimestamps), &duplicate_parsed, &duplicate_error,
+        /*parse_receive_timestamps=*/false));
+    EXPECT_EQ(duplicate_error,
+              "Received a second max_receive_timestamps_per_ack");
+  }
+  const uint8_t kDuplicateExponent[] = {
+      0x9f, 0xed, 0x53, 0x12, 0x01, 0x06, 0x9f, 0xed, 0x53, 0x12, 0x01, 0x06,
+  };
+  {
+    TransportParameters duplicate_parsed;
+    std::string duplicate_error;
+    EXPECT_FALSE(ParseTransportParameters(
+        version_, Perspective::IS_CLIENT, kDuplicateExponent,
+        std::size(kDuplicateExponent), &duplicate_parsed, &duplicate_error,
+        /*parse_receive_timestamps=*/false));
+    EXPECT_EQ(duplicate_error, "Received a second receive_timestamps_exponent");
+  }
+}
+
+TEST_P(TransportParametersTest, ReceiveTimestampsExponentValidation) {
+  // Exponent 20 is the maximum valid value when max_timestamps > 0.
+  {
+    TransportParameters params;
+    params.perspective = Perspective::IS_SERVER;
+    params.max_receive_timestamps_per_ack.set_value(20);
+    params.receive_timestamps_exponent.set_value(20);
+    std::string error_details;
+    EXPECT_TRUE(params.AreValid(&error_details)) << error_details;
+  }
+
+  // Exponent 21 with max_timestamps > 0 is invalid on both server and client.
+  const uint8_t kInvalidExponentParams[] = {
+      // max_receive_timestamps_per_ack = 20
+      0x9f,
+      0xed,
+      0x53,
+      0x11,
+      0x01,
+      0x14,
+      // receive_timestamps_exponent = 21
+      0x9f,
+      0xed,
+      0x53,
+      0x12,
+      0x01,
+      0x15,
+  };
+  for (Perspective perspective :
+       {Perspective::IS_SERVER, Perspective::IS_CLIENT}) {
+    TransportParameters parsed;
+    std::string error_details;
+    EXPECT_FALSE(ParseTransportParameters(
+        version_, perspective, kInvalidExponentParams,
+        std::size(kInvalidExponentParams), &parsed, &error_details,
+        /*parse_receive_timestamps=*/true));
+    EXPECT_FALSE(error_details.empty());
+  }
+
+  // Per draft-ietf-quic-receive-ts-04 section 6, when
+  // max_receive_timestamps_per_ack is absent or 0, receive_timestamps_exponent
+  // MUST be ignored regardless of its value.
+  const uint8_t kIgnoredExponentWhenAbsent[] = {
+      // receive_timestamps_exponent = 25 (max_receive_timestamps_per_ack
+      // absent)
+      0x9f, 0xed, 0x53, 0x12, 0x01, 0x19,
+  };
+  const uint8_t kIgnoredExponentWhenZero[] = {
+      // max_receive_timestamps_per_ack = 0
+      0x9f,
+      0xed,
+      0x53,
+      0x11,
+      0x01,
+      0x00,
+      // receive_timestamps_exponent = 25
+      0x9f,
+      0xed,
+      0x53,
+      0x12,
+      0x01,
+      0x19,
+  };
+  for (Perspective perspective :
+       {Perspective::IS_SERVER, Perspective::IS_CLIENT}) {
+    TransportParameters parsed_absent;
+    std::string error_details;
+    EXPECT_TRUE(ParseTransportParameters(
+        version_, perspective, kIgnoredExponentWhenAbsent,
+        std::size(kIgnoredExponentWhenAbsent), &parsed_absent, &error_details,
+        /*parse_receive_timestamps=*/true))
+        << error_details;
+    EXPECT_EQ(0u, parsed_absent.max_receive_timestamps_per_ack.value());
+
+    TransportParameters parsed_zero;
+    EXPECT_TRUE(ParseTransportParameters(
+        version_, perspective, kIgnoredExponentWhenZero,
+        std::size(kIgnoredExponentWhenZero), &parsed_zero, &error_details,
+        /*parse_receive_timestamps=*/true))
+        << error_details;
+    EXPECT_EQ(0u, parsed_zero.max_receive_timestamps_per_ack.value());
+  }
+}
+
 class TransportParametersTicketSerializationTest : public QuicTest {
  protected:
   void SetUp() override {
@@ -1224,13 +1420,27 @@ TEST_F(TransportParametersTicketSerializationTest,
   EXPECT_NE(original_serialized_params_, serialized);
 }
 
+TEST_F(TransportParametersTicketSerializationTest,
+       ReceiveTimestampsDontChangeOutput) {
+  TransportParameters new_params = original_params_;
+  new_params.max_receive_timestamps_per_ack.set_value(20);
+  new_params.receive_timestamps_exponent.set_value(6);
+  EXPECT_NE(new_params, original_params_);
+
+  std::vector<uint8_t> serialized;
+  ASSERT_TRUE(SerializeTransportParametersForTicket(
+      new_params, application_state_, &serialized));
+  EXPECT_EQ(original_serialized_params_, serialized);
+}
+
 void ParseTransportParametersDoesNotCrash(ParsedQuicVersion version,
                                           Perspective perspective,
                                           const std::vector<uint8_t>& data) {
   TransportParameters params;
   std::string error_details;
   (void)ParseTransportParameters(version, perspective, data.data(), data.size(),
-                                 &params, &error_details);
+                                 &params, &error_details,
+                                 /*parse_receive_timestamps=*/true);
 }
 
 FUZZ_TEST(TransportParametersFuzzTest, ParseTransportParametersDoesNotCrash)

@@ -457,6 +457,8 @@ QuicConfig::QuicConfig()
       ack_delay_exponent_(kADE, PRESENCE_OPTIONAL),
       max_udp_payload_size_(0, PRESENCE_OPTIONAL),
       max_datagram_frame_size_(0, PRESENCE_OPTIONAL),
+      max_receive_timestamps_per_ack_(0, PRESENCE_OPTIONAL),
+      receive_timestamps_exponent_(0, PRESENCE_OPTIONAL),
       active_connection_id_limit_(0, PRESENCE_OPTIONAL) {
   SetDefaults();
 }
@@ -713,6 +715,52 @@ bool QuicConfig::HasReceivedMaxDatagramFrameSize() const {
 
 uint64_t QuicConfig::ReceivedMaxDatagramFrameSize() const {
   return max_datagram_frame_size_.GetReceivedValue();
+}
+
+void QuicConfig::SetMaxReceiveTimestampsPerAckToSend(uint64_t max_timestamps) {
+  max_receive_timestamps_per_ack_.SetSendValue(max_timestamps);
+}
+
+uint64_t QuicConfig::GetMaxReceiveTimestampsPerAckToSend() const {
+  return max_receive_timestamps_per_ack_.GetSendValue();
+}
+
+bool QuicConfig::HasReceivedMaxReceiveTimestampsPerAck() const {
+  return max_receive_timestamps_per_ack_.HasReceivedValue();
+}
+
+uint64_t QuicConfig::ReceivedMaxReceiveTimestampsPerAck() const {
+  return max_receive_timestamps_per_ack_.GetReceivedValue();
+}
+
+void QuicConfig::SetReceiveTimestampsExponentToSend(uint32_t exponent) {
+  receive_timestamps_exponent_.SetSendValue(exponent);
+}
+
+uint32_t QuicConfig::GetReceiveTimestampsExponentToSend() const {
+  return receive_timestamps_exponent_.GetSendValue();
+}
+
+bool QuicConfig::HasReceivedReceiveTimestampsExponent() const {
+  return receive_timestamps_exponent_.HasReceivedValue();
+}
+
+uint32_t QuicConfig::ReceivedReceiveTimestampsExponent() const {
+  return receive_timestamps_exponent_.GetReceivedValue();
+}
+
+std::optional<QuicReceiveTimestampSourcePolicy>
+QuicConfig::GetReceiveTimestampSourcePolicy(Perspective perspective) const {
+  if (HasClientSentConnectionOption(kRTSQ, perspective)) {
+    return QuicReceiveTimestampSourcePolicy::kDefaultClockOnly;
+  }
+  if (HasClientSentConnectionOption(kRTSK, perspective)) {
+    return QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly;
+  }
+  if (HasClientSentConnectionOption(kRTSF, perspective)) {
+    return QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred;
+  }
+  return std::nullopt;
 }
 
 void QuicConfig::SetActiveConnectionIdLimitToSend(
@@ -1058,6 +1106,8 @@ void QuicConfig::SetDefaults() {
   SetAckDelayExponentToSend(kDefaultAckDelayExponent);
   SetMaxPacketSizeToSend(kMaxIncomingPacketSize);
   SetMaxDatagramFrameSizeToSend(kMaxAcceptedDatagramFrameSize);
+  SetMaxReceiveTimestampsPerAckToSend(0);
+  SetReceiveTimestampsExponentToSend(0);
   SetActiveConnectionIdLimitToSend(kMinNumOfActiveConnectionIds);
   SetReliableStreamReset(false);
   scone_packet_interval_ = QuicTimeDelta::Zero();
@@ -1227,6 +1277,12 @@ bool QuicConfig::FillTransportParameters(TransportParameters* params) const {
 
   params->max_udp_payload_size.set_value(GetMaxPacketSizeToSend());
   params->max_datagram_frame_size.set_value(GetMaxDatagramFrameSizeToSend());
+  const uint64_t max_receive_timestamps = GetMaxReceiveTimestampsPerAckToSend();
+  params->max_receive_timestamps_per_ack.set_value(max_receive_timestamps);
+  if (max_receive_timestamps > 0) {
+    params->receive_timestamps_exponent.set_value(
+        GetReceiveTimestampsExponentToSend());
+  }
   params->initial_max_data.set_value(
       GetInitialSessionFlowControlWindowToSend());
   // The max stream data bidirectional transport parameters can be either local
@@ -1417,6 +1473,17 @@ QuicErrorCode QuicConfig::ProcessTransportParameters(
       }
       min_ack_delay_us_draft14_.SetReceivedValue(
           *params.min_ack_delay_us_draft14);
+    }
+    if (params.max_receive_timestamps_per_ack.value() > 0) {
+      if (params.receive_timestamps_exponent.value() >
+          kMaxReceiveTimestampsExponent) {
+        *error_details = "receive_timestamps_exponent exceeds maximum.";
+        return IETF_QUIC_PROTOCOL_VIOLATION;
+      }
+      max_receive_timestamps_per_ack_.SetReceivedValue(
+          params.max_receive_timestamps_per_ack.value());
+      receive_timestamps_exponent_.SetReceivedValue(
+          params.receive_timestamps_exponent.value());
     }
   }
 

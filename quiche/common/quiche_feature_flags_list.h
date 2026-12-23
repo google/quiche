@@ -57,6 +57,7 @@ QUICHE_FLAG(bool, quiche_reloadable_flag_quic_include_datagrams_in_willing_to_wr
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_maybe_copy_datagram_frames, false, true, "If true, maybe copy datagram frames in QuicUnackedPacketMap.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_min_2byte_packet_number, false, false, "When true, QuicPacketCreator will use at least a 2-byte packet number length.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_move_clock_now, false, true, "If true, move the call to clock.Now() in QuicPacketReader::ReadAndDispatchPackets to after socket_api_.ReadMultiplePackets().")
+QUICHE_FLAG(bool, quiche_reloadable_flag_quic_negotiate_receive_timestamps, false, false, "When true, QUIC servers parse and negotiate receive timestamp transport parameters when requested via the RTSQ, RTSK, or RTSF connection option.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_no_stale_control_frames, false, false, "When true, QuicControlFrameManager will not retransmit stale control frames.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_no_write_control_frame_upon_connection_close, false, true, "If trrue, early return before write control frame in OnCanWrite() if the connection is already closed.")
 QUICHE_FLAG(bool, quiche_reloadable_flag_quic_no_write_control_frame_upon_connection_close2, false, true, "If true, QuicSession will block outgoing control frames when the connection is closed.")

@@ -533,15 +533,22 @@ bool TlsServerHandshaker::ProcessTransportParameters(
     *error_details = "Client's transport parameters are missing";
     return false;
   }
+  const bool parse_receive_timestamps =
+      session()->connection()->negotiate_receive_timestamps_on_server();
   std::string parse_error_details;
-  if (!ParseTransportParameters(session()->connection()->version(),
-                                Perspective::IS_CLIENT, client_params_bytes,
-                                params_bytes_len, &client_params,
-                                &parse_error_details)) {
+  if (!ParseTransportParameters(
+          session()->connection()->version(), Perspective::IS_CLIENT,
+          client_params_bytes, params_bytes_len, &client_params,
+          &parse_error_details, parse_receive_timestamps)) {
     QUICHE_DCHECK(!parse_error_details.empty());
     *error_details =
         "Unable to parse client's transport parameters: " + parse_error_details;
     return false;
+  }
+  if (parse_receive_timestamps &&
+      (client_params.max_receive_timestamps_per_ack.value() > 0 ||
+       client_params.receive_timestamps_exponent.value() > 0)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 1, 8);
   }
 
   // Notify QuicConnectionDebugVisitor.
@@ -628,7 +635,8 @@ bool TlsServerHandshaker::TransportParametersMatch(
 
   bool parse_ok = ParseTransportParameters(
       session()->version(), Perspective::IS_SERVER, serialized_params.data(),
-      serialized_params.size(), &params, &error_details);
+      serialized_params.size(), &params, &error_details,
+      /*parse_receive_timestamps=*/true);
 
   if (!parse_ok) {
     return false;

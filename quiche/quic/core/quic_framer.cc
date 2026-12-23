@@ -3954,6 +3954,7 @@ bool QuicFramer::ProcessIetfTimestampsInAckFrame(
       }
     }
   }
+  QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 6, 8);
   return true;
 }
 
@@ -5508,6 +5509,7 @@ bool QuicFramer::AppendIetfTimestampsToAckFrame(const QuicAckFrame& frame,
     return false;
   }
 
+  QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 5, 8);
   return true;
 }
 

@@ -327,18 +327,30 @@ class QUICHE_EXPORT QuicFramer {
   void set_local_max_receive_timestamps_per_ack(uint32_t max_timestamps) {
     local_max_receive_timestamps_per_ack_ = max_timestamps;
   }
+  uint32_t local_max_receive_timestamps_per_ack() const {
+    return local_max_receive_timestamps_per_ack_;
+  }
   // Sets the max number of receive timestamps to send per ACK frame.
   void set_peer_max_receive_timestamps_per_ack(uint32_t max_timestamps) {
     peer_max_receive_timestamps_per_ack_ = max_timestamps;
+  }
+  uint32_t peer_max_receive_timestamps_per_ack() const {
+    return peer_max_receive_timestamps_per_ack_;
   }
 
   // Sets the exponent to use when reading ACK receive timestamps.
   void set_local_receive_timestamps_exponent(uint32_t exponent) {
     local_receive_timestamps_exponent_ = exponent;
   }
+  uint32_t local_receive_timestamps_exponent() const {
+    return local_receive_timestamps_exponent_;
+  }
   // Sets the exponent to use when writing ACK receive timestamps.
   void set_peer_receive_timestamps_exponent(uint32_t exponent) {
     peer_receive_timestamps_exponent_ = exponent;
+  }
+  uint32_t peer_receive_timestamps_exponent() const {
+    return peer_receive_timestamps_exponent_;
   }
 
   // Allows enabling ACK_FREQUENCY and IMMEDIATE_ACK frame processing.

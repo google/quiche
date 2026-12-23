@@ -1890,6 +1890,332 @@ TEST_P(EndToEndTest, ReceiveTimestampsStats) {
             client_stats.application_data_packets_acked);
 }
 
+TEST_P(EndToEndTest, ReceiveTimestampsNegotiatedWithRtsq) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kRTSQ);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().local_receive_timestamps_exponent());
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().peer_receive_timestamps_exponent());
+  const QuicConnectionStats& client_stats = client_connection->GetStats();
+  EXPECT_GT(client_stats.application_data_packets_with_receive_timestamps_acked,
+            0u);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        kDefaultMaxReceiveTimestampsPerAck,
+        server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().local_receive_timestamps_exponent());
+    EXPECT_EQ(
+        kDefaultMaxReceiveTimestampsPerAck,
+        server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().peer_receive_timestamps_exponent());
+    EXPECT_GT(server_connection->GetStats()
+                  .application_data_packets_with_receive_timestamps_acked,
+              0u);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNegotiatedWithRtsf) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kRTSF);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().peer_receive_timestamps_exponent());
+  EXPECT_GT(client_connection->GetStats()
+                .application_data_packets_with_receive_timestamps_acked,
+            0u);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        kDefaultMaxReceiveTimestampsPerAck,
+        server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().peer_receive_timestamps_exponent());
+    EXPECT_GT(server_connection->GetStats()
+                  .application_data_packets_with_receive_timestamps_acked,
+              0u);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNegotiatedWithRtsk) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kRTSK);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().local_receive_timestamps_exponent());
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().peer_receive_timestamps_exponent());
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        kDefaultMaxReceiveTimestampsPerAck,
+        server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().local_receive_timestamps_exponent());
+    EXPECT_EQ(
+        kDefaultMaxReceiveTimestampsPerAck,
+        server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().peer_receive_timestamps_exponent());
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNegotiatedWithRtsqAndRts1) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kRTSQ);
+  client_extra_copts_.push_back(kRTS1);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(1u,
+            client_connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().local_receive_timestamps_exponent());
+  EXPECT_EQ(1u,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            client_connection->framer().peer_receive_timestamps_exponent());
+  EXPECT_GT(client_connection->GetStats()
+                .application_data_packets_with_receive_timestamps_acked,
+            0u);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        1u, server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().local_receive_timestamps_exponent());
+    EXPECT_EQ(
+        1u, server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+              server_connection->framer().peer_receive_timestamps_exponent());
+    EXPECT_GT(server_connection->GetStats()
+                  .application_data_packets_with_receive_timestamps_acked,
+              0u);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNotNegotiatedWithRts1Alone) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kRTS1);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(0u,
+            client_connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, client_connection->GetStats()
+                    .application_data_packets_with_receive_timestamps_acked);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        0u, server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(
+        0u, server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(0u, server_connection->GetStats()
+                      .application_data_packets_with_receive_timestamps_acked);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNotNegotiatedWhenServerFlagDisabled) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false);
+  client_extra_copts_.push_back(kRTSQ);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            client_connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, client_connection->GetStats()
+                    .application_data_packets_with_receive_timestamps_acked);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        0u, server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(
+        0u, server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(0u, server_connection->GetStats()
+                      .application_data_packets_with_receive_timestamps_acked);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsNotNegotiatedWithoutConnectionOption) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_config_.SetMaxReceiveTimestampsPerAckToSend(
+      kDefaultMaxReceiveTimestampsPerAck);
+  client_config_.SetReceiveTimestampsExponentToSend(
+      kDefaultReceiveTimestampsExponent);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_NE(client_connection, nullptr);
+  EXPECT_EQ(0u,
+            client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, client_connection->GetStats()
+                    .application_data_packets_with_receive_timestamps_acked);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        0u, server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(
+        0u, server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(0u, server_connection->GetStats()
+                      .application_data_packets_with_receive_timestamps_acked);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
+TEST_P(EndToEndTest, ReceiveTimestampsZeroRttRespectsFreshHandshake) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  client_extra_copts_.push_back(kTRTT);
+  client_extra_copts_.push_back(kRTSQ);
+  ASSERT_TRUE(Initialize());
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+  QuicConnection* first_client_connection = GetClientConnection();
+  ASSERT_NE(first_client_connection, nullptr);
+  EXPECT_EQ(
+      kDefaultMaxReceiveTimestampsPerAck,
+      first_client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_GT(first_client_connection->GetStats()
+                .application_data_packets_with_receive_timestamps_acked,
+            0u);
+
+  client_->Disconnect();
+
+  // Disable the server flag before 0-RTT resumption and verify the resumed
+  // connection does not reuse the cached receive timestamp parameters.
+  server_thread_->ScheduleAndWaitForCompletion(
+      [] { SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false); });
+
+  client_->Connect();
+  EXPECT_TRUE(client_->client()->WaitForHandshakeConfirmed());
+  ASSERT_TRUE(client_->client()->connected());
+  EXPECT_TRUE(SendSynchronousFooRequestAndCheckResponse());
+  EXPECT_TRUE(client_->client()->EarlyDataAccepted());
+
+  QuicConnection* second_client_connection = GetClientConnection();
+  ASSERT_NE(second_client_connection, nullptr);
+  EXPECT_EQ(
+      0u,
+      second_client_connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, second_client_connection->GetStats()
+                    .application_data_packets_with_receive_timestamps_acked);
+
+  server_thread_->Pause();
+  QuicConnection* server_connection = GetServerConnection();
+  if (server_connection != nullptr) {
+    EXPECT_EQ(
+        0u, server_connection->framer().local_max_receive_timestamps_per_ack());
+    EXPECT_EQ(
+        0u, server_connection->framer().peer_max_receive_timestamps_per_ack());
+    EXPECT_EQ(0u, server_connection->GetStats()
+                      .application_data_packets_with_receive_timestamps_acked);
+  } else {
+    ADD_FAILURE() << "Missing server connection";
+  }
+  server_thread_->Resume();
+}
+
 TEST_P(EndToEndTest, SimpleRequestResponseForcedVersionNegotiation) {
   client_supported_versions_.insert(client_supported_versions_.begin(),
                                     QuicVersionReservedForNegotiation());

@@ -356,6 +356,11 @@ inline constexpr uint32_t kMaxReceiveTimestampsExponent = 20;
 inline constexpr uint32_t kMaxReceiveTimestampsUsefulExponent =
     10;  // 2^10 us ≈ 1ms
 
+// Default receive timestamp parameters advertised when receive timestamp
+// negotiation is enabled via RTS[QKF].
+inline constexpr uint32_t kDefaultMaxReceiveTimestampsPerAck = 24;
+inline constexpr uint32_t kDefaultReceiveTimestampsExponent = 6;
+
 }  // namespace quic
 
 #endif  // QUICHE_QUIC_CORE_QUIC_CONSTANTS_H_

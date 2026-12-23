@@ -1603,6 +1603,10 @@ class QUICHE_EXPORT QuicConnection
       uint32_t max_timestamps, uint32_t exponent,
       QuicReceiveTimestampSourcePolicy source_policy);
 
+  bool negotiate_receive_timestamps_on_server() const {
+    return negotiate_receive_timestamps_on_server_;
+  }
+
   // Returns true if the spin bit should be enabled per the RFC 9000 spin
   // participation guidance.
   bool ShouldEnableSpinBit() const;
@@ -2689,6 +2693,8 @@ class QUICHE_EXPORT QuicConnection
   // True if spin bit is enabled for this connection.
   bool spin_bit_enabled_ : 1 = false;
   bool fix_mtu_discovery_ : 1 = GetQuicReloadableFlag(quic_fix_mtu_discovery);
+  const bool negotiate_receive_timestamps_on_server_ : 1 =
+      GetQuicReloadableFlag(quic_negotiate_receive_timestamps);
   bool send_acks_after_on_can_write_ : 1 = false;
   bool coalesce_ping_with_last_packet_ : 1 = false;
   // Set by the client-only DAOP connection option, or by QuicDispatcher on the

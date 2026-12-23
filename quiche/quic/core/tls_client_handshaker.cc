@@ -349,7 +349,7 @@ bool TlsClientHandshaker::ProcessTransportParameters(
   if (!ParseTransportParameters(
           session()->connection()->version(), Perspective::IS_SERVER,
           param_bytes, param_bytes_len, received_transport_params_.get(),
-          &parse_error_details)) {
+          &parse_error_details, /*parse_receive_timestamps=*/true)) {
     QUICHE_DCHECK(!parse_error_details.empty());
     *error_details =
         "Unable to parse server's transport parameters: " + parse_error_details;

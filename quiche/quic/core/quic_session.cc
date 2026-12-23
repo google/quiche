@@ -100,6 +100,13 @@ std::unique_ptr<QuicWriteBlockedListInterface> CreateWriteBlockedList(
   return nullptr;
 }
 
+uint32_t GetDefaultMaxReceiveTimestampsPerAck(const QuicConfig& config,
+                                              Perspective perspective) {
+  return config.HasClientSentConnectionOption(kRTS1, perspective)
+             ? 1
+             : kDefaultMaxReceiveTimestampsPerAck;
+}
+
 }  // namespace
 
 void QuicSession::SavedConfig::DeleteConfig(ParsedQuicVersion version) {
@@ -234,6 +241,20 @@ void QuicSession::Initialize() {
         connection_->version().IsIetfQuic()) {
       config()->SetMinAckDelayDraft14Us(kDefaultMinAckDelayTimeMs *
                                         kNumMicrosPerMilli);
+    }
+    // If the client selected a receive timestamp source via RTSQ, RTSK or
+    // RTSF, ask the server to send receive timestamps by advertising the
+    // default transport parameters, unless a limit is already configured.
+    // RTS1 limits the requested count to 1. Clients opt in through the
+    // connection option alone, so this does not check
+    // quic_negotiate_receive_timestamps.
+    if (connection_->version().IsIetfQuic() &&
+        config()->GetReceiveTimestampSourcePolicy(perspective_).has_value() &&
+        config()->GetMaxReceiveTimestampsPerAckToSend() == 0) {
+      config()->SetMaxReceiveTimestampsPerAckToSend(
+          GetDefaultMaxReceiveTimestampsPerAck(*config(), perspective_));
+      config()->SetReceiveTimestampsExponentToSend(
+          kDefaultReceiveTimestampsExponent);
     }
     if (config()->HasClientRequestedIndependentOption(kBCFR, perspective_)) {
       bundle_retransmitted_crypto_frames_ = true;
@@ -1426,6 +1447,25 @@ void QuicSession::OnConfigNegotiated() {
   }
 
   QUIC_DVLOG(1) << ENDPOINT << "OnConfigNegotiated";
+  // If the client asked for receive timestamps and selected a timestamp source
+  // via RTSQ, RTSK or RTSF, ask the client for receive timestamps in return by
+  // advertising the default transport parameters, unless a limit is already
+  // configured. RTS1 limits the requested count to 1. Servers also require
+  // quic_negotiate_receive_timestamps. This has to happen here, since the
+  // server serializes its transport parameters after OnConfigNegotiated()
+  // returns.
+  if (perspective_ == Perspective::IS_SERVER && version().IsIetfQuic() &&
+      config()->HasReceivedMaxReceiveTimestampsPerAck() &&
+      config()->GetReceiveTimestampSourcePolicy(perspective_).has_value() &&
+      connection_->negotiate_receive_timestamps_on_server()) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 2, 8);
+    if (config()->GetMaxReceiveTimestampsPerAckToSend() == 0) {
+      config()->SetMaxReceiveTimestampsPerAckToSend(
+          GetDefaultMaxReceiveTimestampsPerAck(*config(), perspective_));
+      config()->SetReceiveTimestampsExponentToSend(
+          kDefaultReceiveTimestampsExponent);
+    }
+  }
   connection_->SetFromConfig(*config());
 
   if (VersionIsIetfQuic(transport_version())) {

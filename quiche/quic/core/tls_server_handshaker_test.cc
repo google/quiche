@@ -20,6 +20,7 @@
 #include "quiche/quic/core/crypto/certificate_util.h"
 #include "quiche/quic/core/crypto/certificate_view.h"
 #include "quiche/quic/core/crypto/client_proof_source.h"
+#include "quiche/quic/core/crypto/crypto_protocol.h"
 #include "quiche/quic/core/crypto/proof_source.h"
 #include "quiche/quic/core/crypto/proof_verifier.h"
 #include "quiche/quic/core/crypto/quic_compressed_certs_cache.h"
@@ -27,6 +28,7 @@
 #include "quiche/quic/core/crypto/quic_crypto_server_config.h"
 #include "quiche/quic/core/crypto/quic_random.h"
 #include "quiche/quic/core/crypto/transport_parameters.h"
+#include "quiche/quic/core/quic_constants.h"
 #include "quiche/quic/core/quic_crypto_client_stream.h"
 #include "quiche/quic/core/quic_error_codes.h"
 #include "quiche/quic/core/quic_session.h"
@@ -2354,6 +2356,81 @@ TEST_P(TlsServerHandshakerTest, SelectCertificateForwardsClientHello) {
   ExpectHandshakeSuccessful();
   EXPECT_TRUE(recording_proof_source->called_with_client_hello());
   EXPECT_TRUE(recording_proof_source->saw_supported_groups_extension());
+}
+
+TEST_P(TlsServerHandshakerTest,
+       ReceiveTimestampsParsingUsesLatchedFlagWhenDisabled) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false);
+  InitializeServer();
+  // Flip the flag after server_connection_ has latched it to false.
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+
+  NiceMock<MockQuicConnectionDebugVisitor> debug_visitor;
+  std::optional<TransportParameters> received_client_params;
+  EXPECT_CALL(debug_visitor, OnTransportParametersReceived(_))
+      .WillOnce([&](const TransportParameters& params) {
+        received_client_params.emplace(params);
+      });
+  server_connection_->set_debug_visitor(&debug_visitor);
+
+  InitializeFakeClient();
+  client_session_->config()->SetConnectionOptionsToSend({kRTSQ});
+  client_session_->config()->SetMaxReceiveTimestampsPerAckToSend(
+      kDefaultMaxReceiveTimestampsPerAck);
+  client_session_->config()->SetReceiveTimestampsExponentToSend(
+      kDefaultReceiveTimestampsExponent);
+
+  CompleteCryptoHandshake();
+  ExpectHandshakeSuccessful();
+  ASSERT_TRUE(received_client_params.has_value());
+  EXPECT_EQ(0u, received_client_params->max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(0u, received_client_params->receive_timestamps_exponent.value());
+  EXPECT_FALSE(received_client_params->custom_parameters.contains(
+      static_cast<TransportParameters::TransportParameterId>(0x1fed5311)));
+  EXPECT_FALSE(received_client_params->custom_parameters.contains(
+      static_cast<TransportParameters::TransportParameterId>(0x1fed5312)));
+  EXPECT_EQ(
+      0u, server_connection_->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u,
+            server_connection_->framer().peer_max_receive_timestamps_per_ack());
+  server_connection_->set_debug_visitor(nullptr);
+}
+
+TEST_P(TlsServerHandshakerTest,
+       ReceiveTimestampsParsingUsesLatchedFlagWhenEnabled) {
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  InitializeServer();
+  // Flip the flag after server_connection_ has latched it to true.
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false);
+
+  NiceMock<MockQuicConnectionDebugVisitor> debug_visitor;
+  std::optional<TransportParameters> received_client_params;
+  EXPECT_CALL(debug_visitor, OnTransportParametersReceived(_))
+      .WillOnce([&](const TransportParameters& params) {
+        received_client_params.emplace(params);
+      });
+  server_connection_->set_debug_visitor(&debug_visitor);
+
+  InitializeFakeClient();
+  client_session_->config()->SetConnectionOptionsToSend({kRTSQ});
+  client_session_->config()->SetMaxReceiveTimestampsPerAckToSend(
+      kDefaultMaxReceiveTimestampsPerAck);
+  client_session_->config()->SetReceiveTimestampsExponentToSend(
+      kDefaultReceiveTimestampsExponent);
+
+  CompleteCryptoHandshake();
+  ExpectHandshakeSuccessful();
+  ASSERT_TRUE(received_client_params.has_value());
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            received_client_params->max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            received_client_params->receive_timestamps_exponent.value());
+  EXPECT_EQ(
+      kDefaultMaxReceiveTimestampsPerAck,
+      server_connection_->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            server_connection_->framer().peer_max_receive_timestamps_per_ack());
+  server_connection_->set_debug_visitor(nullptr);
 }
 
 }  // namespace

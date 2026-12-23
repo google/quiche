@@ -4207,6 +4207,213 @@ TEST_P(QuicSessionTestServer,
   EXPECT_TRUE(session_.control_frame_manager().WillingToWrite());
 }
 
+TEST_P(QuicSessionTestServer,
+       ServerDoesNotNegotiateReceiveTimestampsWithoutClientTransportParam) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  // Construct a fresh connection after enabling the flag so it latches true.
+  auto* connection = new StrictMock<MockQuicConnection>(
+      &helper_, &alarm_factory_, Perspective::IS_SERVER,
+      SupportedVersions(GetParam()));
+  TestSession session(connection, &session_visitor_);
+  ASSERT_TRUE(connection->negotiate_receive_timestamps_on_server());
+
+  session.config()->SetInitialReceivedConnectionOptions({kRTSQ});
+  connection->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  session.OnConfigNegotiated();
+  EXPECT_EQ(0u, session.config()->GetMaxReceiveTimestampsPerAckToSend());
+  EXPECT_EQ(0u, connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, connection->framer().peer_max_receive_timestamps_per_ack());
+}
+
+TEST_P(QuicSessionTestServer,
+       ServerExplicitReceiveTimestampsConfigEnablesIncomingEvenWithFlagFalse) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false);
+  auto* connection = new StrictMock<MockQuicConnection>(
+      &helper_, &alarm_factory_, Perspective::IS_SERVER,
+      SupportedVersions(GetParam()));
+  TestSession session(connection, &session_visitor_);
+  ASSERT_FALSE(connection->negotiate_receive_timestamps_on_server());
+
+  session.config()->SetMaxReceiveTimestampsPerAckToSend(16);
+  session.config()->SetReceiveTimestampsExponentToSend(4);
+  connection->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  session.OnConfigNegotiated();
+
+  TransportParameters server_params;
+  server_params.perspective = Perspective::IS_SERVER;
+  ASSERT_TRUE(session.FillTransportParameters(&server_params));
+  EXPECT_EQ(16u, server_params.max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(4u, server_params.receive_timestamps_exponent.value());
+  EXPECT_EQ(16u, connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(4u, connection->framer().local_receive_timestamps_exponent());
+  EXPECT_EQ(0u, connection->framer().peer_max_receive_timestamps_per_ack());
+}
+
+TEST_P(QuicSessionTestClientUnconfigured,
+       ClientNegotiatesReceiveTimestampsEvenWithServerFlagDisabled) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, false);
+  // Construct a fresh connection after disabling the flag so it latches false.
+  auto* connection = new StrictMock<MockQuicConnection>(
+      &helper_, &alarm_factory_, Perspective::IS_CLIENT,
+      SupportedVersions(GetParam()));
+  TestSession session(connection, &session_visitor_);
+  ASSERT_FALSE(connection->negotiate_receive_timestamps_on_server());
+
+  session.config()->SetConnectionOptionsToSend({kRTSF});
+  session.Initialize();
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            session.config()->GetMaxReceiveTimestampsPerAckToSend());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            session.config()->GetReceiveTimestampsExponentToSend());
+  EXPECT_EQ(kDefaultMaxReceiveTimestampsPerAck,
+            connection->framer().local_max_receive_timestamps_per_ack());
+  EXPECT_EQ(kDefaultReceiveTimestampsExponent,
+            connection->framer().local_receive_timestamps_exponent());
+  EXPECT_EQ(0u, connection->framer().peer_max_receive_timestamps_per_ack());
+
+  TransportParameters server_params;
+  server_params.perspective = Perspective::IS_SERVER;
+  server_params.original_destination_connection_id =
+      connection->connection_id();
+  server_params.initial_source_connection_id = connection->connection_id();
+  server_params.max_receive_timestamps_per_ack.set_value(20);
+  server_params.receive_timestamps_exponent.set_value(6);
+  std::string error_details;
+  ASSERT_THAT(session.ProcessTransportParameters(
+                  server_params, /*is_resumption=*/false, &error_details),
+              IsQuicNoError())
+      << error_details;
+  session.OnConfigNegotiated();
+
+  EXPECT_EQ(20u, connection->framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(6u, connection->framer().peer_receive_timestamps_exponent());
+}
+
+TEST_P(QuicSessionTestClientUnconfigured,
+       ClientLimitsReceiveTimestampsToOneWithRts1) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  struct ClientResult {
+    uint64_t config_max;
+    uint32_t config_exponent;
+    uint32_t framer_local_max;
+    uint32_t framer_local_exponent;
+  };
+  auto init_client = [&](const QuicTagVector& copts) -> ClientResult {
+    auto* connection = new StrictMock<MockQuicConnection>(
+        &helper_, &alarm_factory_, Perspective::IS_CLIENT,
+        SupportedVersions(GetParam()));
+    TestSession session(connection, &session_visitor_);
+    session.config()->SetConnectionOptionsToSend(copts);
+    session.Initialize();
+    return {
+        .config_max = session.config()->GetMaxReceiveTimestampsPerAckToSend(),
+        .config_exponent =
+            session.config()->GetReceiveTimestampsExponentToSend(),
+        .framer_local_max =
+            connection->framer().local_max_receive_timestamps_per_ack(),
+        .framer_local_exponent =
+            connection->framer().local_receive_timestamps_exponent(),
+    };
+  };
+
+  using ::testing::FieldsAre;
+  EXPECT_THAT(init_client({kRTSQ, kRTS1}),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent));
+  EXPECT_THAT(init_client({kRTSK, kRTS1}),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent));
+  EXPECT_THAT(init_client({kRTSF, kRTS1}),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent));
+  EXPECT_THAT(init_client({kRTS1}), FieldsAre(0u, 0u, 0u, 0u));
+}
+
+TEST_P(QuicSessionTestServer, ServerLimitsReceiveTimestampsToOneWithRts1) {
+  if (!VersionIsIetfQuic(transport_version())) {
+    return;
+  }
+  SetQuicReloadableFlag(quic_negotiate_receive_timestamps, true);
+  struct ServerResult {
+    uint64_t config_max;
+    uint32_t config_exponent;
+    uint64_t param_max;
+    uint64_t param_exponent;
+    uint32_t framer_local_max;
+    uint32_t framer_peer_max;
+  };
+  auto negotiate_server = [&](const QuicTagVector& copts,
+                              uint64_t client_max_timestamps) -> ServerResult {
+    auto* connection = new StrictMock<MockQuicConnection>(
+        &helper_, &alarm_factory_, Perspective::IS_SERVER,
+        SupportedVersions(GetParam()));
+    TestSession session(connection, &session_visitor_);
+    QUICHE_CHECK(connection->negotiate_receive_timestamps_on_server());
+
+    TransportParameters client_params;
+    client_params.perspective = Perspective::IS_CLIENT;
+    client_params.initial_source_connection_id =
+        connection->client_connection_id();
+    client_params.google_connection_options = copts;
+    client_params.max_receive_timestamps_per_ack.set_value(
+        client_max_timestamps);
+    client_params.receive_timestamps_exponent.set_value(
+        kDefaultReceiveTimestampsExponent);
+    std::string error_details;
+    QUICHE_CHECK_EQ(session.ProcessTransportParameters(
+                        client_params, /*is_resumption=*/false, &error_details),
+                    QUIC_NO_ERROR)
+        << error_details;
+    connection->SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+    session.OnConfigNegotiated();
+
+    TransportParameters server_params;
+    server_params.perspective = Perspective::IS_SERVER;
+    QUICHE_CHECK(session.FillTransportParameters(&server_params));
+    return {
+        .config_max = session.config()->GetMaxReceiveTimestampsPerAckToSend(),
+        .config_exponent =
+            session.config()->GetReceiveTimestampsExponentToSend(),
+        .param_max = server_params.max_receive_timestamps_per_ack.value(),
+        .param_exponent = server_params.receive_timestamps_exponent.value(),
+        .framer_local_max =
+            connection->framer().local_max_receive_timestamps_per_ack(),
+        .framer_peer_max =
+            connection->framer().peer_max_receive_timestamps_per_ack(),
+    };
+  };
+
+  using ::testing::FieldsAre;
+  EXPECT_THAT(negotiate_server({kRTSQ}, kDefaultMaxReceiveTimestampsPerAck),
+              FieldsAre(kDefaultMaxReceiveTimestampsPerAck,
+                        kDefaultReceiveTimestampsExponent,
+                        kDefaultMaxReceiveTimestampsPerAck,
+                        kDefaultReceiveTimestampsExponent,
+                        kDefaultMaxReceiveTimestampsPerAck,
+                        kDefaultMaxReceiveTimestampsPerAck));
+  EXPECT_THAT(negotiate_server({kRTSQ, kRTS1}, 1),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent, 1u, 1u));
+  EXPECT_THAT(negotiate_server({kRTSK, kRTS1}, 1),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent, 1u, 1u));
+  EXPECT_THAT(negotiate_server({kRTSF, kRTS1}, 1),
+              FieldsAre(1u, kDefaultReceiveTimestampsExponent, 1u,
+                        kDefaultReceiveTimestampsExponent, 1u, 1u));
+  EXPECT_THAT(negotiate_server({kRTS1}, 1), FieldsAre(0u, 0u, 0u, 0u, 0u, 0u));
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace quic

@@ -528,6 +528,23 @@ class QUICHE_EXPORT QuicConfig {
   bool HasReceivedMaxDatagramFrameSize() const;
   uint64_t ReceivedMaxDatagramFrameSize() const;
 
+  // IETF QUIC max_receive_timestamps_per_ack and receive_timestamps_exponent
+  // transport parameters (draft-ietf-quic-receive-ts-04).
+  void SetMaxReceiveTimestampsPerAckToSend(uint64_t max_timestamps);
+  uint64_t GetMaxReceiveTimestampsPerAckToSend() const;
+  bool HasReceivedMaxReceiveTimestampsPerAck() const;
+  uint64_t ReceivedMaxReceiveTimestampsPerAck() const;
+
+  void SetReceiveTimestampsExponentToSend(uint32_t exponent);
+  uint32_t GetReceiveTimestampsExponentToSend() const;
+  bool HasReceivedReceiveTimestampsExponent() const;
+  uint32_t ReceivedReceiveTimestampsExponent() const;
+
+  // Returns the receive timestamp source policy selected by the client's
+  // RTSQ/RTSK/RTSF connection option, or std::nullopt if none is present.
+  std::optional<QuicReceiveTimestampSourcePolicy>
+  GetReceiveTimestampSourcePolicy(Perspective perspective) const;
+
   // IETF QUIC active_connection_id_limit transport parameter.
   void SetActiveConnectionIdLimitToSend(uint64_t active_connection_id_limit);
   uint64_t GetActiveConnectionIdLimitToSend() const;
@@ -732,6 +749,12 @@ class QUICHE_EXPORT QuicConfig {
   // Maximum DATAGRAM/MESSAGE frame size in bytes.
   // Uses the max_datagram_frame_size transport parameter in IETF QUIC.
   QuicFixedUint62 max_datagram_frame_size_;
+
+  // Maximum number of receive timestamps per ACK frame and timestamp exponent.
+  // Uses max_receive_timestamps_per_ack and receive_timestamps_exponent
+  // transport parameters in IETF QUIC (draft-ietf-quic-receive-ts-04).
+  QuicFixedUint62 max_receive_timestamps_per_ack_;
+  QuicFixedUint32 receive_timestamps_exponent_;
 
   // Maximum number of connection IDs from the peer.
   // Uses the active_connection_id_limit transport parameter in IETF QUIC.

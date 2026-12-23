@@ -537,6 +537,8 @@ TEST_P(QuicConfigTest, FillTransportParams) {
       4 * kMinimumFlowControlSendWindow);
   config_.SetMaxPacketSizeToSend(kMaxPacketSizeForTest);
   config_.SetMaxDatagramFrameSizeToSend(kMaxDatagramFrameSizeForTest);
+  config_.SetMaxReceiveTimestampsPerAckToSend(20);
+  config_.SetReceiveTimestampsExponentToSend(6);
   config_.SetActiveConnectionIdLimitToSend(kActiveConnectionIdLimitForTest);
 
   config_.SetOriginalConnectionIdToSend(TestConnectionId(0x1111));
@@ -583,6 +585,8 @@ TEST_P(QuicConfigTest, FillTransportParams) {
   EXPECT_EQ(kMaxPacketSizeForTest, params.max_udp_payload_size.value());
   EXPECT_EQ(kMaxDatagramFrameSizeForTest,
             params.max_datagram_frame_size.value());
+  EXPECT_EQ(20u, params.max_receive_timestamps_per_ack.value());
+  EXPECT_EQ(6u, params.receive_timestamps_exponent.value());
   EXPECT_EQ(kActiveConnectionIdLimitForTest,
             params.active_connection_id_limit.value());
 
@@ -734,6 +738,8 @@ TEST_P(QuicConfigTest, ProcessTransportParametersServer) {
                                                kMinimumFlowControlSendWindow);
   params.max_udp_payload_size.set_value(kMaxPacketSizeForTest);
   params.max_datagram_frame_size.set_value(kMaxDatagramFrameSizeForTest);
+  params.max_receive_timestamps_per_ack.set_value(20);
+  params.receive_timestamps_exponent.set_value(6);
   params.initial_max_streams_bidi.set_value(kDefaultMaxStreamsPerConnection);
   params.stateless_reset_token = CreateStatelessResetTokenForTest();
   params.max_ack_delay.set_value(kMaxAckDelayForTest);
@@ -787,6 +793,8 @@ TEST_P(QuicConfigTest, ProcessTransportParametersServer) {
   EXPECT_FALSE(config_.HasReceivedMaxAckDelayMs());
   EXPECT_FALSE(config_.HasReceivedAckDelayExponent());
   EXPECT_FALSE(config_.HasReceivedMinAckDelayDraft14Us());
+  EXPECT_FALSE(config_.HasReceivedMaxReceiveTimestampsPerAck());
+  EXPECT_FALSE(config_.HasReceivedReceiveTimestampsExponent());
   EXPECT_FALSE(config_.HasReceivedOriginalConnectionId());
   EXPECT_FALSE(config_.HasReceivedInitialSourceConnectionId());
   EXPECT_FALSE(config_.HasReceivedRetrySourceConnectionId());
@@ -850,6 +858,11 @@ TEST_P(QuicConfigTest, ProcessTransportParametersServer) {
 
   ASSERT_TRUE(config_.HasReceivedAckDelayExponent());
   EXPECT_EQ(config_.ReceivedAckDelayExponent(), kAckDelayExponentForTest);
+
+  ASSERT_TRUE(config_.HasReceivedMaxReceiveTimestampsPerAck());
+  EXPECT_EQ(config_.ReceivedMaxReceiveTimestampsPerAck(), 20u);
+  ASSERT_TRUE(config_.HasReceivedReceiveTimestampsExponent());
+  EXPECT_EQ(config_.ReceivedReceiveTimestampsExponent(), 6u);
 
   ASSERT_TRUE(config_.HasReceivedActiveConnectionIdLimit());
   EXPECT_EQ(config_.ReceivedActiveConnectionIdLimit(),
@@ -922,6 +935,72 @@ TEST_P(QuicConfigTest, SendPreferredIPv4Address) {
   EXPECT_EQ(preferred_address_connection_id_and_token.first, new_connection_id);
   EXPECT_EQ(preferred_address_connection_id_and_token.second,
             new_stateless_reset_token);
+}
+
+TEST_P(QuicConfigTest, ReceiveTimestampsTransportParameters) {
+  if (!version_.IsIetfQuic()) {
+    return;
+  }
+
+  // Exponent is ignored when max_receive_timestamps_per_ack is 0.
+  {
+    QuicConfig config;
+    TransportParameters params;
+    params.max_receive_timestamps_per_ack.set_value(0);
+    params.receive_timestamps_exponent.set_value(25);
+    std::string error_details;
+    EXPECT_THAT(config.ProcessTransportParameters(
+                    params, /*is_resumption=*/false, &error_details),
+                IsQuicNoError())
+        << error_details;
+    EXPECT_FALSE(config.HasReceivedMaxReceiveTimestampsPerAck());
+    EXPECT_FALSE(config.HasReceivedReceiveTimestampsExponent());
+  }
+
+  // Exponent > 20 is rejected when max_receive_timestamps_per_ack > 0.
+  {
+    QuicConfig config;
+    TransportParameters params;
+    params.max_receive_timestamps_per_ack.set_value(20);
+    params.receive_timestamps_exponent.set_value(21);
+    std::string error_details;
+    EXPECT_THAT(config.ProcessTransportParameters(
+                    params, /*is_resumption=*/false, &error_details),
+                IsError(IETF_QUIC_PROTOCOL_VIOLATION));
+  }
+
+  // FillTransportParameters omits exponent when max_timestamps is 0.
+  {
+    QuicConfig config;
+    config.SetReceiveTimestampsExponentToSend(6);
+    TransportParameters params;
+    EXPECT_TRUE(config.FillTransportParameters(&params));
+    EXPECT_EQ(0u, params.max_receive_timestamps_per_ack.value());
+    EXPECT_EQ(0u, params.receive_timestamps_exponent.value());
+  }
+}
+
+TEST_P(QuicConfigTest, ReceiveTimestampSourcePolicyFromConnectionOptions) {
+  EXPECT_EQ(std::nullopt,
+            config_.GetReceiveTimestampSourcePolicy(Perspective::IS_CLIENT));
+  EXPECT_EQ(std::nullopt,
+            config_.GetReceiveTimestampSourcePolicy(Perspective::IS_SERVER));
+
+  config_.SetConnectionOptionsToSend({kRTSQ});
+  EXPECT_EQ(QuicReceiveTimestampSourcePolicy::kDefaultClockOnly,
+            config_.GetReceiveTimestampSourcePolicy(Perspective::IS_CLIENT));
+  config_.SetConnectionOptionsToSend({kRTSK});
+  EXPECT_EQ(QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly,
+            config_.GetReceiveTimestampSourcePolicy(Perspective::IS_CLIENT));
+  config_.SetConnectionOptionsToSend({kRTSF});
+  EXPECT_EQ(QuicReceiveTimestampSourcePolicy::kKernelTimestampsPreferred,
+            config_.GetReceiveTimestampSourcePolicy(Perspective::IS_CLIENT));
+
+  QuicConfig server_config;
+  server_config.SetInitialReceivedConnectionOptions({kRTSK});
+  EXPECT_EQ(
+      QuicReceiveTimestampSourcePolicy::kKernelTimestampsOnly,
+      server_config.GetReceiveTimestampSourcePolicy(Perspective::IS_SERVER));
 }
 
 }  // namespace

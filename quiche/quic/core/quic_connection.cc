@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -186,6 +187,13 @@ bool ContainsNonProbingFrame(const SerializedPacket& packet) {
     }
   }
   return false;
+}
+
+// Converts `value` to uint32_t, clamping it to the largest uint32_t value
+// instead of truncating it.
+uint32_t ClampToUint32(uint64_t value) {
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(value, std::numeric_limits<uint32_t>::max()));
 }
 
 }  // namespace
@@ -771,6 +779,34 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
     QuicAckFrequencyFrame frame;
     frame.reordering_threshold = config.peer_reordering_threshold();
     uber_received_packet_manager_.OnAckFrequencyFrame(frame);
+  }
+
+  if (version().IsIetfQuic()) {
+    // Parse ACK_RECEIVE_TIMESTAMPS frames if we ask the peer to send them.
+    if (config.GetMaxReceiveTimestampsPerAckToSend() > 0) {
+      EnableIncomingReceiveTimestamps(
+          ClampToUint32(config.GetMaxReceiveTimestampsPerAckToSend()),
+          config.GetReceiveTimestampsExponentToSend());
+    }
+
+    // Send ACK_RECEIVE_TIMESTAMPS frames if the peer asked for them and the
+    // client selected a timestamp source via RTSQ, RTSK or RTSF. Clients opt
+    // in through the connection option alone; servers also require
+    // quic_negotiate_receive_timestamps.
+    const bool is_server = perspective_ == Perspective::IS_SERVER;
+    const bool allowed_by_flag =
+        !is_server || negotiate_receive_timestamps_on_server_;
+    const std::optional<QuicReceiveTimestampSourcePolicy> source_policy =
+        config.GetReceiveTimestampSourcePolicy(perspective_);
+    if (allowed_by_flag && config.HasReceivedMaxReceiveTimestampsPerAck() &&
+        source_policy.has_value()) {
+      if (is_server) {
+        QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 3, 8);
+      }
+      EnableOutgoingReceiveTimestamps(
+          ClampToUint32(config.ReceivedMaxReceiveTimestampsPerAck()),
+          config.ReceivedReceiveTimestampsExponent(), *source_policy);
+    }
   }
 }
 

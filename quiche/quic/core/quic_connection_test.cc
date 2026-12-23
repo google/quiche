@@ -67,6 +67,7 @@ using testing::IgnoreResult;
 using testing::InSequence;
 using testing::Invoke;
 using testing::InvokeWithoutArgs;
+using testing::IsEmpty;
 using testing::Ref;
 using testing::Return;
 using testing::SaveArg;
@@ -21439,6 +21440,58 @@ TEST_P(QuicConnectionTest, EnableIncomingReceiveTimestampsNonIetfQuicBug) {
 
   EXPECT_QUIC_BUG(connection_.EnableIncomingReceiveTimestamps(16, 6),
                   "Trying to enable QUIC receive timestamps for non-IETF QUIC");
+}
+
+TEST_P(
+    QuicConnectionTest,
+    SetFromConfigDoesNotEnableOutgoingReceiveTimestampsWithoutConnectionOption) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+
+  QuicConfig config;
+  TransportParameters params;
+  params.original_destination_connection_id = connection_.connection_id();
+  params.initial_source_connection_id = connection_.connection_id();
+  params.max_receive_timestamps_per_ack.set_value(
+      kDefaultMaxReceiveTimestampsPerAck);
+  params.receive_timestamps_exponent.set_value(
+      kDefaultReceiveTimestampsExponent);
+  std::string error_details;
+  ASSERT_THAT(config.ProcessTransportParameters(params, /*is_resumption=*/false,
+                                                &error_details),
+              IsQuicNoError())
+      << error_details;
+  EXPECT_TRUE(config.HasReceivedMaxReceiveTimestampsPerAck());
+  EXPECT_EQ(std::nullopt,
+            config.GetReceiveTimestampSourcePolicy(Perspective::IS_CLIENT));
+
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+
+  EXPECT_TRUE(connection_.connected());
+  EXPECT_EQ(0u, connection_.framer().peer_max_receive_timestamps_per_ack());
+  EXPECT_EQ(0u, connection_.framer().peer_receive_timestamps_exponent());
+
+  connection_.SetEncrypter(
+      ENCRYPTION_FORWARD_SECURE,
+      std::make_unique<TaggingEncrypter>(ENCRYPTION_FORWARD_SECURE));
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  writer_->framer()->framer()->set_local_max_receive_timestamps_per_ack(
+      kDefaultMaxReceiveTimestampsPerAck);
+  writer_->framer()->framer()->set_local_receive_timestamps_exponent(
+      kDefaultReceiveTimestampsExponent);
+
+  EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(2);
+  ProcessDataPacket(1);
+  ProcessDataPacket(2);
+
+  ASSERT_EQ(1u, writer_->ack_frames().size());
+  EXPECT_THAT(writer_->ack_frames()[0].received_packet_times, IsEmpty());
+  EXPECT_THAT(connection_.GetUpdatedAckFrame().ack_frame->received_packet_times,
+              IsEmpty());
 }
 
 TEST_P(QuicConnectionTest, CoalescePingWithLastPacketDisabledWhenFlagFalse) {

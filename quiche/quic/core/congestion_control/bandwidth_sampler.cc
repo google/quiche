@@ -520,6 +520,9 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
         *recv_time0 < *recv_time1) {
       const QuicBandwidth recv_rate = QuicBandwidth::FromBytesAndTimeDelta(
           total_bytes_acked_ - a0.total_bytes_acked, *recv_time1 - *recv_time0);
+      if (recv_rate < sample.bandwidth) {
+        QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 8, 8);
+      }
       sample.bandwidth = std::min(sample.bandwidth, recv_rate);
     }
   }

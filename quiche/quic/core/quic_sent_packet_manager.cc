@@ -1404,6 +1404,7 @@ void QuicSentPacketManager::OnAckTimestamp(QuicPacketNumber packet_number,
                           });
   if (packet_it != packets_acked_.end() &&
       packet_it->packet_number == packet_number) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_negotiate_receive_timestamps, 7, 8);
     packet_it->receive_timestamp = timestamp;
   }
 }

@@ -94,7 +94,8 @@ bool ShouldDeferAckOnlyPackets(const ParsedQuicVersion& version,
   std::string error_details;
   if (!ParseTransportParameters(
           version, Perspective::IS_CLIENT, transport_params.data(),
-          transport_params.size(), &params, &error_details) ||
+          transport_params.size(), &params, &error_details,
+          /*parse_receive_timestamps=*/false) ||
       !params.google_connection_options.has_value() ||
       !ContainsQuicTag(*params.google_connection_options, kSDAO)) {
     return false;

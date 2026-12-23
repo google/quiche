@@ -78,6 +78,10 @@ enum TransportParameters::TransportParameterId : uint64_t {
 
   kMaxDatagramFrameSize = 0x20,
 
+  // draft-ietf-quic-receive-ts-04.
+  kMaxReceiveTimestampsPerAck = 0x1fed5311,
+  kReceiveTimestampsExponent = 0x1fed5312,
+
   // https://github.com/quicwg/base-drafts/wiki/Quantum-Readiness-test
   kDiscard = 0x173E,
 
@@ -159,6 +163,10 @@ std::string TransportParameterIdToString(
       return "retry_source_connection_id";
     case TransportParameters::kMaxDatagramFrameSize:
       return "max_datagram_frame_size";
+    case TransportParameters::kMaxReceiveTimestampsPerAck:
+      return "max_receive_timestamps_per_ack";
+    case TransportParameters::kReceiveTimestampsExponent:
+      return "receive_timestamps_exponent";
     case TransportParameters::kDiscard:
       return "discard";
     case TransportParameters::kSconeSupported:
@@ -253,6 +261,8 @@ bool TransportParameterIdIsKnown(
     case TransportParameters::kMinAckDelayDraft14:
     case TransportParameters::kReliableStreamReset:
     case TransportParameters::kVersionInformation:
+    case TransportParameters::kMaxReceiveTimestampsPerAck:
+    case TransportParameters::kReceiveTimestampsExponent:
       return true;
   }
   return false;
@@ -461,6 +471,8 @@ std::string TransportParameters::ToString() const {
           retry_source_connection_id->ToString();
   }
   rv += max_datagram_frame_size.ToString(/*for_use_in_list=*/true);
+  rv += max_receive_timestamps_per_ack.ToString(/*for_use_in_list=*/true);
+  rv += receive_timestamps_exponent.ToString(/*for_use_in_list=*/true);
   if (discard_length >= 0) {
     absl::StrAppend(&rv, " ", TransportParameterIdToString(kDiscard),
                     " length: ", discard_length);
@@ -524,6 +536,8 @@ TransportParameters::TransportParameters()
                                  kMinActiveConnectionIdLimitTransportParam,
                                  quiche::kVarInt62MaxValue),
       max_datagram_frame_size(kMaxDatagramFrameSize),
+      max_receive_timestamps_per_ack(kMaxReceiveTimestampsPerAck),
+      receive_timestamps_exponent(kReceiveTimestampsExponent),
       scone_supported(false),
       initial_round_trip_time_us(kInitialRoundTripTime),
       disable_active_migration(false),
@@ -556,6 +570,8 @@ TransportParameters::TransportParameters(const TransportParameters& other)
       initial_source_connection_id(other.initial_source_connection_id),
       retry_source_connection_id(other.retry_source_connection_id),
       max_datagram_frame_size(other.max_datagram_frame_size),
+      max_receive_timestamps_per_ack(other.max_receive_timestamps_per_ack),
+      receive_timestamps_exponent(other.receive_timestamps_exponent),
       scone_supported(other.scone_supported),
       initial_round_trip_time_us(other.initial_round_trip_time_us),
       google_handshake_message(other.google_handshake_message),
@@ -601,6 +617,10 @@ bool TransportParameters::operator==(const TransportParameters& rhs) const {
         retry_source_connection_id == rhs.retry_source_connection_id &&
         max_datagram_frame_size.value() ==
             rhs.max_datagram_frame_size.value() &&
+        max_receive_timestamps_per_ack.value() ==
+            rhs.max_receive_timestamps_per_ack.value() &&
+        receive_timestamps_exponent.value() ==
+            rhs.receive_timestamps_exponent.value() &&
         reliable_stream_reset == rhs.reliable_stream_reset &&
         scone_supported == rhs.scone_supported &&
         initial_round_trip_time_us.value() ==
@@ -698,6 +718,13 @@ bool TransportParameters::AreValid(std::string* error_details) const {
     *error_details = "min_ack_delay cannot be larger than max_ack_delay";
     return false;
   }
+  if (max_receive_timestamps_per_ack.value() > 0 &&
+      receive_timestamps_exponent.value() > kMaxReceiveTimestampsExponent) {
+    *error_details = absl::StrCat(
+        "receive_timestamps_exponent ", receive_timestamps_exponent.value(),
+        " exceeds maximum ", kMaxReceiveTimestampsExponent);
+    return false;
+  }
   if (version_information.has_value()) {
     const QuicVersionLabel& chosen_version =
         version_information->chosen_version;
@@ -730,7 +757,10 @@ bool TransportParameters::AreValid(std::string* error_details) const {
       initial_max_streams_bidi.IsValid() && initial_max_streams_uni.IsValid() &&
       ack_delay_exponent.IsValid() && max_ack_delay.IsValid() &&
       active_connection_id_limit.IsValid() &&
-      max_datagram_frame_size.IsValid() && initial_round_trip_time_us.IsValid();
+      max_datagram_frame_size.IsValid() &&
+      max_receive_timestamps_per_ack.IsValid() &&
+      receive_timestamps_exponent.IsValid() &&
+      initial_round_trip_time_us.IsValid();
   if (!ok) {
     *error_details = "Invalid transport parameters " + this->ToString();
   }
@@ -796,6 +826,8 @@ bool SerializeTransportParameters(const TransportParameters& in,
       kConnectionIdParameterLength +      // initial_source_connection_id
       kConnectionIdParameterLength +      // retry_source_connection_id
       kIntegerParameterLength +           // max_datagram_frame_size
+      kIntegerParameterLength +           // max_receive_timestamps_per_ack
+      kIntegerParameterLength +           // receive_timestamps_exponent
       kTypeAndValueLength +               // reliable_stream_reset
       kTypeAndValueLength +               // scone_supported
       kIntegerParameterLength +           // initial_round_trip_time_us
@@ -821,6 +853,8 @@ bool SerializeTransportParameters(const TransportParameters& in,
       TransportParameters::kMinAckDelayDraft14,
       TransportParameters::kActiveConnectionIdLimit,
       TransportParameters::kMaxDatagramFrameSize,
+      TransportParameters::kMaxReceiveTimestampsPerAck,
+      TransportParameters::kReceiveTimestampsExponent,
       TransportParameters::kReliableStreamReset,
       TransportParameters::kDiscard,
       TransportParameters::kSconeSupported,
@@ -1044,6 +1078,22 @@ bool SerializeTransportParameters(const TransportParameters& in,
         if (!in.max_datagram_frame_size.Write(&writer)) {
           QUIC_BUG(Failed to write max_datagram_frame_size)
               << "Failed to write max_datagram_frame_size for " << in;
+          return false;
+        }
+      } break;
+      // max_receive_timestamps_per_ack
+      case TransportParameters::kMaxReceiveTimestampsPerAck: {
+        if (!in.max_receive_timestamps_per_ack.Write(&writer)) {
+          QUIC_BUG(Failed to write max_receive_timestamps_per_ack)
+              << "Failed to write max_receive_timestamps_per_ack for " << in;
+          return false;
+        }
+      } break;
+      // receive_timestamps_exponent
+      case TransportParameters::kReceiveTimestampsExponent: {
+        if (!in.receive_timestamps_exponent.Write(&writer)) {
+          QUIC_BUG(Failed to write receive_timestamps_exponent)
+              << "Failed to write receive_timestamps_exponent for " << in;
           return false;
         }
       } break;
@@ -1299,9 +1349,12 @@ bool SerializeTransportParameters(const TransportParameters& in,
 bool ParseTransportParameters(ParsedQuicVersion version,
                               Perspective perspective, const uint8_t* in,
                               size_t in_len, TransportParameters* out,
-                              std::string* error_details) {
+                              std::string* error_details,
+                              bool parse_receive_timestamps) {
   out->perspective = perspective;
   QuicDataReader reader(reinterpret_cast<const char*>(in), in_len);
+  bool received_ignored_max_receive_timestamps_per_ack = false;
+  bool received_ignored_receive_timestamps_exponent = false;
 
   while (!reader.IsDoneReading()) {
     uint64_t param_id64;
@@ -1581,6 +1634,34 @@ bool ParseTransportParameters(ParsedQuicVersion version,
         }
         out->min_ack_delay_us_draft14 = delay_value;
       } break;
+      case TransportParameters::kMaxReceiveTimestampsPerAck:
+        if (parse_receive_timestamps) {
+          parse_success = out->max_receive_timestamps_per_ack.Read(
+              &value_reader, error_details);
+        } else {
+          if (received_ignored_max_receive_timestamps_per_ack) {
+            *error_details =
+                "Received a second " + TransportParameterIdToString(param_id);
+            return false;
+          }
+          received_ignored_max_receive_timestamps_per_ack = true;
+          (void)value_reader.ReadRemainingPayload();
+        }
+        break;
+      case TransportParameters::kReceiveTimestampsExponent:
+        if (parse_receive_timestamps) {
+          parse_success = out->receive_timestamps_exponent.Read(&value_reader,
+                                                                error_details);
+        } else {
+          if (received_ignored_receive_timestamps_exponent) {
+            *error_details =
+                "Received a second " + TransportParameterIdToString(param_id);
+            return false;
+          }
+          received_ignored_receive_timestamps_exponent = true;
+          (void)value_reader.ReadRemainingPayload();
+        }
+        break;
       default:
         if (out->custom_parameters.find(param_id) !=
             out->custom_parameters.end()) {
