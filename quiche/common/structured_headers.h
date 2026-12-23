@@ -5,6 +5,7 @@
 #ifndef QUICHE_COMMON_STRUCTURED_HEADERS_H_
 #define QUICHE_COMMON_STRUCTURED_HEADERS_H_
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -58,6 +59,26 @@ namespace structured_headers {
 // present in Structured Header values, and will cause the entire header to fail
 // to parse.)
 
+namespace internal {
+
+template <typename T>
+concept CharacterType = std::same_as<T, char> || std::same_as<T, wchar_t> ||
+#ifdef __cpp_char8_t
+                        std::same_as<T, char8_t> ||
+#endif
+                        std::same_as<T, char16_t> || std::same_as<T, char32_t>;
+
+// Matches integer types (other than `int64_t` itself) whose entire value range
+// fits losslessly in `int64_t`. Excludes `bool`, character types, and unsigned
+// types at least 64 bits wide (whose values above `INT64_MAX` would wrap).
+template <typename T>
+concept Int64Widening =
+    !std::same_as<T, int64_t> && !std::same_as<T, bool> && !CharacterType<T> &&
+    ((std::signed_integral<T> && sizeof(T) <= sizeof(int64_t)) ||
+     (std::unsigned_integral<T> && sizeof(T) < sizeof(int64_t)));
+
+}  // namespace internal
+
 class QUICHE_EXPORT Item {
  public:
   enum ItemType {
@@ -99,6 +120,9 @@ class QUICHE_EXPORT Item {
 
   Item() noexcept;
   explicit Item(int64_t value) noexcept;
+  template <typename T>
+    requires(internal::Int64Widening<T>)
+  explicit Item(T value) noexcept : Item(static_cast<int64_t>(value)) {}
   explicit Item(double value) noexcept;
   explicit Item(bool value) noexcept;
 
@@ -499,6 +523,9 @@ class QUICHE_EXPORT ItemView final {
 
   ItemView() noexcept;
   ItemView(int64_t value) noexcept;
+  template <typename T>
+    requires(internal::Int64Widening<T>)
+  ItemView(T value) noexcept : ItemView(static_cast<int64_t>(value)) {}
   ItemView(double value) noexcept;
   ItemView(bool value) noexcept;
 

@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
@@ -963,6 +964,90 @@ TEST(StructuredHeaderTest, PointerConversionDisallowed) {
   static_assert(kPointerConversionDisallowed<void (Dummy::*)() const>);
   static_assert(kPointerConversionDisallowed<void (Dummy::*)() noexcept>);
   static_assert(kPointerConversionDisallowed<std::nullptr_t>);
+}
+
+TEST(StructuredHeaderTest, ScalarConstructors) {
+  // Accepted integer types widen losslessly into int64_t.
+  static_assert(std::is_constructible_v<Item, int8_t>);
+  static_assert(std::is_constructible_v<Item, uint8_t>);
+  static_assert(std::is_constructible_v<Item, int16_t>);
+  static_assert(std::is_constructible_v<Item, uint16_t>);
+  static_assert(std::is_constructible_v<Item, int32_t>);
+  static_assert(std::is_constructible_v<Item, uint32_t>);
+  static_assert(std::is_constructible_v<Item, int64_t>);
+  static_assert(std::is_constructible_v<Item, int>);
+  static_assert(std::is_constructible_v<Item, decltype(42L)>);
+  static_assert(std::is_constructible_v<Item, decltype(42LL)>);
+  static_assert(std::is_constructible_v<Item, float>);
+  static_assert(std::is_constructible_v<Item, double>);
+  static_assert(std::is_constructible_v<Item, bool>);
+  static_assert(!std::is_convertible_v<int, Item>);
+
+  static_assert(std::is_convertible_v<int8_t, ItemView>);
+  static_assert(std::is_convertible_v<uint8_t, ItemView>);
+  static_assert(std::is_convertible_v<int16_t, ItemView>);
+  static_assert(std::is_convertible_v<uint16_t, ItemView>);
+  static_assert(std::is_convertible_v<int32_t, ItemView>);
+  static_assert(std::is_convertible_v<uint32_t, ItemView>);
+  static_assert(std::is_convertible_v<int64_t, ItemView>);
+  static_assert(std::is_convertible_v<int, ItemView>);
+  static_assert(std::is_convertible_v<decltype(42L), ItemView>);
+  static_assert(std::is_convertible_v<decltype(42LL), ItemView>);
+  static_assert(std::is_convertible_v<float, ItemView>);
+  static_assert(std::is_convertible_v<double, ItemView>);
+  static_assert(std::is_convertible_v<bool, ItemView>);
+
+  // Character types, 64-bit unsigned integers, and pointers are rejected.
+  static_assert(!std::is_constructible_v<Item, char>);
+  static_assert(!std::is_constructible_v<Item, wchar_t>);
+#ifdef __cpp_char8_t
+  static_assert(!std::is_constructible_v<Item, char8_t>);
+#endif
+  static_assert(!std::is_constructible_v<Item, char16_t>);
+  static_assert(!std::is_constructible_v<Item, char32_t>);
+  static_assert(!std::is_constructible_v<Item, uint64_t>);
+  static_assert(!std::is_constructible_v<Item, decltype(42ULL)>);
+  static_assert(!std::is_constructible_v<Item, const char*>);
+  static_assert(!std::is_constructible_v<Item, int*>);
+  static_assert(!std::is_constructible_v<Item, void*>);
+  static_assert(!std::is_constructible_v<Item, std::nullptr_t>);
+
+  static_assert(!std::is_constructible_v<ItemView, char>);
+  static_assert(!std::is_constructible_v<ItemView, wchar_t>);
+#ifdef __cpp_char8_t
+  static_assert(!std::is_constructible_v<ItemView, char8_t>);
+#endif
+  static_assert(!std::is_constructible_v<ItemView, char16_t>);
+  static_assert(!std::is_constructible_v<ItemView, char32_t>);
+  static_assert(!std::is_constructible_v<ItemView, uint64_t>);
+  static_assert(!std::is_constructible_v<ItemView, decltype(42ULL)>);
+  static_assert(!std::is_constructible_v<ItemView, const char*>);
+  static_assert(!std::is_constructible_v<ItemView, int*>);
+  static_assert(!std::is_constructible_v<ItemView, void*>);
+  static_assert(!std::is_constructible_v<ItemView, std::nullptr_t>);
+
+  EXPECT_EQ(Item(std::numeric_limits<int8_t>::min()).GetInteger(), -128);
+  EXPECT_EQ(Item(std::numeric_limits<uint8_t>::max()).GetInteger(), 255);
+  EXPECT_EQ(Item(std::numeric_limits<int16_t>::min()).GetInteger(), -32768);
+  EXPECT_EQ(Item(std::numeric_limits<uint16_t>::max()).GetInteger(), 65535);
+  EXPECT_EQ(Item(std::numeric_limits<int32_t>::min()).GetInteger(),
+            -2147483648LL);
+  EXPECT_EQ(Item(std::numeric_limits<uint32_t>::max()).GetInteger(),
+            4294967295LL);
+  EXPECT_EQ(Item(42).GetInteger(), 42);
+  EXPECT_EQ(Item(42L).GetInteger(), 42);
+  EXPECT_EQ(Item(42LL).GetInteger(), 42);
+  EXPECT_EQ(Item(1.5f).GetDecimal(), 1.5);
+  EXPECT_EQ(Item(true).GetBoolean(), true);
+
+  EXPECT_EQ(SerializeItem(std::numeric_limits<int8_t>::min()), "-128");
+  EXPECT_EQ(SerializeItem(std::numeric_limits<uint8_t>::max()), "255");
+  EXPECT_EQ(SerializeItem(std::numeric_limits<uint32_t>::max()), "4294967295");
+  EXPECT_EQ(SerializeItem(42), "42");
+  EXPECT_EQ(SerializeItem(42L), "42");
+  EXPECT_EQ(SerializeItem(42LL), "42");
+  EXPECT_EQ(SerializeItem(1.5f), "1.5");
+  EXPECT_EQ(SerializeItem(true), "?1");
 }
 
 }  // namespace structured_headers
