@@ -231,10 +231,21 @@ DEFINE_STATIC_QUIC_TAG(AKDU);  // Unlimited number of packets
                                // received before acking
 DEFINE_STATIC_QUIC_TAG(AKDF);  // Use min(1ms, SmoothedRTT) as the ack
                                // decimation delay floor.
-DEFINE_STATIC_QUIC_TAG(AFF1);  // Use SRTT in building
-                               // AckFrequencyFrame.
-DEFINE_STATIC_QUIC_TAG(AFF2);  // Send AckFrequencyFrame upon
-                               // handshake completion.
+DEFINE_STATIC_QUIC_TAG(AFF1);  // DEPRECATED
+DEFINE_STATIC_QUIC_TAG(AFF2);  // DEPRECATED
+DEFINE_STATIC_QUIC_TAG(AFF4);  // Dynamically send AckFrequencyFrame based on
+                               // floor(CWND / 4), SRTT, and reordering.
+DEFINE_STATIC_QUIC_TAG(AFF6);  // Dynamically send AckFrequencyFrame based on
+                               // round(CWND / 6), SRTT, and reordering.
+DEFINE_STATIC_QUIC_TAG(AFF8);  // Dynamically send AckFrequencyFrame based on
+                               // ceil(CWND / 8), SRTT, and reordering.
+DEFINE_STATIC_QUIC_TAG(AFFT);  // When the peer supports ACK_FREQUENCY, bundle
+                               // an IMMEDIATE_ACK with a stream FIN when there
+                               // is no other data to send.
+DEFINE_STATIC_QUIC_TAG(AFFP);  // With AFF4, AFF6, or AFF8, compute PTO using
+                               // at least the peer's max_ack_delay transport
+                               // parameter, even if ACK_FREQUENCY requested a
+                               // smaller max_ack_delay.
 DEFINE_STATIC_QUIC_TAG(AFIA);  // Send MinAckDelay transport parameter to allow
                                // receipt of ACK_FREQUENCY and IMMEDIATE_ACK
 DEFINE_STATIC_QUIC_TAG(SSLR);  // Slow Start Large Reduction.

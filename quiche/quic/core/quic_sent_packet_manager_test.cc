@@ -130,9 +130,13 @@ class QuicSentPacketManagerTest : public QuicTest {
 
  protected:
   const CongestionControlType kInitialCongestionControlType = kCubicBytes;
-  explicit QuicSentPacketManagerTest(bool is_ietf_quic = false)
-      : manager_(Perspective::IS_SERVER, &clock_, QuicRandom::GetInstance(),
-                 &stats_, kInitialCongestionControlType, is_ietf_quic),
+  explicit QuicSentPacketManagerTest(
+      bool is_ietf_quic = false,
+      std::optional<bool> can_send_ack_frequency_override = std::nullopt)
+      : manager_(MaybeSetAckFrequencyFlag(Perspective::IS_SERVER,
+                                          can_send_ack_frequency_override),
+                 &clock_, QuicRandom::GetInstance(), &stats_,
+                 kInitialCongestionControlType, is_ietf_quic),
         send_algorithm_(new StrictMock<MockSendAlgorithm>),
         network_change_visitor_(new StrictMock<MockNetworkChangeVisitor>) {
     QuicSentPacketManagerPeer::SetSendAlgorithm(&manager_, send_algorithm_);
@@ -161,6 +165,16 @@ class QuicSentPacketManagerTest : public QuicTest {
   }
 
   ~QuicSentPacketManagerTest() override {}
+
+  static Perspective MaybeSetAckFrequencyFlag(
+      Perspective perspective,
+      std::optional<bool> can_send_ack_frequency_override) {
+    if (can_send_ack_frequency_override.has_value()) {
+      SetQuicReloadableFlag(quic_can_send_ack_frequency2,
+                            *can_send_ack_frequency_override);
+    }
+    return perspective;
+  }
 
   QuicByteCount BytesInFlight() { return manager_.GetBytesInFlight(); }
   void VerifyUnackedPackets(uint64_t* packets, size_t num_packets) {
@@ -3228,37 +3242,341 @@ TEST_F(QuicSentPacketManagerTest, ClearDataInDatagramFrameAfterPacketSent) {
   EXPECT_EQ(datagram_frame->datagram_length, 0);
 }
 
-// TODO(b/389762349): Re-enable these tests when sending AckFrequency is
-// restored.
-#if 0
-TEST_F(QuicSentPacketManagerTest, BuildAckFrequencyFrame) {
-  SetQuicReloadableFlag(quic_can_send_ack_frequency, true);
+TEST_F(QuicSentPacketManagerTest, CanSendAckFrequencyRequiresFlagAndAffOption) {
+  for (QuicTag option : {kAFF4, kAFF6, kAFF8}) {
+    SetQuicReloadableFlag(quic_can_send_ack_frequency2, false);
+    QuicSentPacketManager manager(Perspective::IS_SERVER, &clock_,
+                                  QuicRandom::GetInstance(), &stats_,
+                                  kInitialCongestionControlType,
+                                  /*is_ietf_quic=*/true);
+    QuicConfig config;
+    QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+    QuicConfigPeer::SetReceivedConnectionOptions(&config, {option});
+    manager.SetFromConfig(config);
+    manager.SetHandshakeConfirmed();
+    EXPECT_FALSE(manager.CanSendAckFrequency());
+  }
+
+  for (QuicTag option : {kAFF4, kAFF6, kAFF8}) {
+    SetQuicReloadableFlag(quic_can_send_ack_frequency2, true);
+    QuicSentPacketManager manager(Perspective::IS_SERVER, &clock_,
+                                  QuicRandom::GetInstance(), &stats_,
+                                  kInitialCongestionControlType,
+                                  /*is_ietf_quic=*/true);
+    QuicConfig config;
+    QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+    manager.SetFromConfig(config);
+    manager.SetHandshakeConfirmed();
+    // Without AFF4, AFF6, or AFF8, CanSendAckFrequency() remains false.
+    EXPECT_FALSE(manager.CanSendAckFrequency());
+
+    // Applying AFF4, AFF6, or AFF8 via server experiment enables ACK_FREQUENCY.
+    manager.ApplyConnectionOptions({option});
+    EXPECT_TRUE(manager.CanSendAckFrequency());
+  }
+
+  for (QuicTag option : {kAFF4, kAFF6, kAFF8}) {
+    SetQuicReloadableFlag(quic_can_send_ack_frequency2, true);
+    QuicSentPacketManager client_manager(Perspective::IS_CLIENT, &clock_,
+                                         QuicRandom::GetInstance(), &stats_,
+                                         kInitialCongestionControlType,
+                                         /*is_ietf_quic=*/true);
+    QuicConfig config;
+    QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+    config.SetClientConnectionOptions({option});
+    client_manager.SetFromConfig(config);
+    EXPECT_FALSE(client_manager.CanSendAckFrequency());
+    client_manager.SetHandshakeConfirmed();
+    EXPECT_TRUE(client_manager.CanSendAckFrequency());
+  }
+}
+
+class QuicSentPacketManagerAckFrequencyTest : public QuicSentPacketManagerTest {
+ protected:
+  explicit QuicSentPacketManagerAckFrequencyTest(
+      bool can_send_ack_frequency = true)
+      : QuicSentPacketManagerTest(/*is_ietf_quic=*/true,
+                                  can_send_ack_frequency) {}
+
+  // Configures |manager_| with |options|, sends and acks an ACK_FREQUENCY
+  // frame requesting a 5ms max_ack_delay, sends a data packet, and returns the
+  // PTO delay.
+  QuicTime::Delta PtoDelayAfterAckFrequencyFrame(const QuicTagVector& options) {
+    EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+    EXPECT_CALL(*network_change_visitor_, OnCongestionChange())
+        .Times(AnyNumber());
+    EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _))
+        .Times(AnyNumber());
+    EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+        .Times(AnyNumber());
+    EXPECT_CALL(*send_algorithm_, PacingRate(_))
+        .WillRepeatedly(Return(QuicBandwidth::Zero()));
+    EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+        .WillRepeatedly(Return(10 * kDefaultTCPMSS));
+    QuicConfig config;
+    QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+    QuicConfigPeer::SetReceivedConnectionOptions(&config, options);
+    manager_.SetFromConfig(config);
+    manager_.SetHandshakeConfirmed();
+
+    const QuicTime::Delta requested_max_ack_delay =
+        QuicTime::Delta::FromMilliseconds(5);
+    SerializedPacket packet1 = MakePacketWithAckFrequencyFrame(
+        /*packet_number=*/1, /*ack_frequency_sequence_number=*/1,
+        requested_max_ack_delay);
+    manager_.OnPacketSent(&packet1, clock_.Now(), NOT_RETRANSMISSION,
+                          HAS_RETRANSMITTABLE_DATA, /*measure_rtt=*/true,
+                          ECN_NOT_ECT);
+    clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(100));
+    manager_.OnAckFrameStart(QuicPacketNumber(1), QuicTime::Delta::Zero(),
+                             clock_.Now());
+    manager_.OnAckRange(QuicPacketNumber(1), QuicPacketNumber(2));
+    manager_.OnAckFrameEnd(clock_.Now(), QuicPacketNumber(1),
+                           ENCRYPTION_FORWARD_SECURE, kEmptyCounts);
+    EXPECT_EQ(manager_.peer_max_ack_delay(), requested_max_ack_delay);
+
+    SendDataPacket(2, ENCRYPTION_FORWARD_SECURE);
+    return manager_.GetRetransmissionTime() - clock_.Now();
+  }
+
+  QuicTime::Delta ExpectedPtoDelay(QuicTime::Delta max_ack_delay) {
+    const RttStats* rtt_stats = manager_.GetRttStats();
+    return rtt_stats->smoothed_rtt() +
+           std::max(kPtoRttvarMultiplier * rtt_stats->mean_deviation(),
+                    kAlarmGranularity) +
+           max_ack_delay;
+  }
+};
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       PtoUsesRequestedMaxAckDelayWithoutAffp) {
+  EXPECT_EQ(PtoDelayAfterAckFrequencyFrame({kAFF8}),
+            ExpectedPtoDelay(QuicTime::Delta::FromMilliseconds(5)));
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       PtoUsesTransportMaxAckDelayWithAffp) {
+  EXPECT_EQ(PtoDelayAfterAckFrequencyFrame({kAFF8, kAFFP}),
+            ExpectedPtoDelay(QuicTime::Delta::FromMilliseconds(
+                kDefaultPeerDelayedAckTimeMs)));
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       PtoIgnoresStandaloneAffpWithoutAckFrequencyMode) {
+  EXPECT_EQ(PtoDelayAfterAckFrequencyFrame({kAFFP}),
+            ExpectedPtoDelay(QuicTime::Delta::FromMilliseconds(5)));
+  EXPECT_FALSE(manager_.CanSendAckFrequency());
+}
+
+class QuicSentPacketManagerAckFrequencyDisabledTest
+    : public QuicSentPacketManagerAckFrequencyTest {
+ protected:
+  QuicSentPacketManagerAckFrequencyDisabledTest()
+      : QuicSentPacketManagerAckFrequencyTest(
+            /*can_send_ack_frequency=*/false) {}
+};
+
+TEST_F(QuicSentPacketManagerAckFrequencyDisabledTest,
+       PtoIgnoresAffpWhenFlagDisabled) {
+  EXPECT_EQ(PtoDelayAfterAckFrequencyFrame({kAFF8, kAFFP}),
+            ExpectedPtoDelay(QuicTime::Delta::FromMilliseconds(5)));
+  EXPECT_FALSE(manager_.CanSendAckFrequency());
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       OnAckFrequencyFrameSentIgnoresSupersededRetransmission) {
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange())
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, PacingRate(_))
+      .WillRepeatedly(Return(QuicBandwidth::Zero()));
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(10 * kDefaultTCPMSS));
+  EXPECT_CALL(*send_algorithm_, CanSend(_)).WillRepeatedly(Return(true));
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  manager_.SetFromConfig(config);
+  manager_.SetHandshakeConfirmed();
+
+  SerializedPacket packet1 = MakePacketWithAckFrequencyFrame(
+      /*packet_number=*/1, /*ack_frequency_sequence_number=*/1,
+      QuicTime::Delta::FromMilliseconds(10));
+  manager_.OnPacketSent(&packet1, clock_.Now(), NOT_RETRANSMISSION,
+                        HAS_RETRANSMITTABLE_DATA, /*measure_rtt=*/true,
+                        ECN_NOT_ECT);
+
+  SerializedPacket packet2 = MakePacketWithAckFrequencyFrame(
+      /*packet_number=*/2, /*ack_frequency_sequence_number=*/2,
+      QuicTime::Delta::FromMilliseconds(4));
+  manager_.OnPacketSent(&packet2, clock_.Now(), NOT_RETRANSMISSION,
+                        HAS_RETRANSMITTABLE_DATA, /*measure_rtt=*/true,
+                        ECN_NOT_ECT);
+
+  // A retransmission carrying superseded sequence number 1 must not re-append
+  // 10 ms after sequence number 2 in `in_use_sent_ack_delays_`.
+  SerializedPacket packet3 = MakePacketWithAckFrequencyFrame(
+      /*packet_number=*/3, /*ack_frequency_sequence_number=*/1,
+      QuicTime::Delta::FromMilliseconds(10));
+  manager_.OnPacketSent(&packet3, clock_.Now(), LOSS_RETRANSMISSION,
+                        HAS_RETRANSMITTABLE_DATA, /*measure_rtt=*/true,
+                        ECN_NOT_ECT);
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(20));
+  manager_.OnAckFrameStart(QuicPacketNumber(2), QuicTime::Delta::Zero(),
+                           clock_.Now());
+  manager_.OnAckRange(QuicPacketNumber(2), QuicPacketNumber(3));
+  manager_.OnAckFrameEnd(clock_.Now(), QuicPacketNumber(1),
+                         ENCRYPTION_FORWARD_SECURE, kEmptyCounts);
+  EXPECT_EQ(manager_.peer_max_ack_delay(),
+            QuicTime::Delta::FromMilliseconds(4));
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       BuildAckFrequencyFrameCwndScalingAff8) {
   EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
   EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
   QuicConfig config;
   QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
   manager_.SetFromConfig(config);
   manager_.SetHandshakeConfirmed();
 
-  // Set up RTTs.
-  auto* rtt_stats = const_cast<RttStats*>(manager_.GetRttStats());
-  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(80),
-                       /*ack_delay=*/QuicTime::Delta::Zero(),
-                       /*now=*/QuicTime::Zero());
-  // Make sure srtt and min_rtt are different.
-  rtt_stats->UpdateRtt(
-      QuicTime::Delta::FromMilliseconds(160),
-      /*ack_delay=*/QuicTime::Delta::Zero(),
-      /*now=*/QuicTime::Zero() + QuicTime::Delta::FromMilliseconds(24));
-
-  auto frame = manager_.GetUpdatedAckFrequencyFrame();
-  EXPECT_EQ(frame.requested_max_ack_delay,
-            std::max(rtt_stats->min_rtt() * 0.25,
-                     QuicTime::Delta::FromMilliseconds(1u)));
-  EXPECT_EQ(frame.ack_eliciting_threshold, 9u);
-  EXPECT_EQ(frame.reordering_threshold, kDefaultPacketReorderingThreshold);
+  struct TestCase {
+    QuicPacketCount cwnd_packets;
+    uint64_t expected_threshold;
+  };
+  static constexpr TestCase kTestCases[] = {
+      {0, 0},  {1, 0},  {4, 0},    {8, 0},    {9, 1},    {10, 1},
+      {16, 1}, {17, 2}, {24, 2},   {25, 3},   {32, 3},   {64, 7},
+      {72, 8}, {73, 9}, {152, 18}, {153, 19}, {200, 19},
+  };
+  for (const TestCase& test_case : kTestCases) {
+    EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+        .WillOnce(Return(test_case.cwnd_packets * kDefaultTCPMSS));
+    QuicAckFrequencyFrame frame = manager_.GetUpdatedAckFrequencyFrame();
+    EXPECT_EQ(frame.ack_eliciting_threshold, test_case.expected_threshold)
+        << "cwnd_packets=" << test_case.cwnd_packets;
+    EXPECT_EQ(frame.reordering_threshold, kDefaultPacketReorderingThreshold);
+  }
 }
-#endif
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       BuildAckFrequencyFrameCwndScalingAff6) {
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF6});
+  manager_.SetFromConfig(config);
+  manager_.SetHandshakeConfirmed();
+
+  struct TestCase {
+    QuicPacketCount cwnd_packets;
+    uint64_t expected_threshold;
+  };
+  static constexpr TestCase kTestCases[] = {
+      {0, 0},  {1, 0},  {6, 0},   {8, 0},    {9, 1},    {10, 1},
+      {14, 1}, {15, 2}, {20, 2},  {21, 3},   {26, 3},   {27, 4},
+      {32, 4}, {33, 5}, {64, 10}, {116, 18}, {117, 19}, {200, 19},
+  };
+  for (const TestCase& test_case : kTestCases) {
+    EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+        .WillOnce(Return(test_case.cwnd_packets * kDefaultTCPMSS));
+    QuicAckFrequencyFrame frame = manager_.GetUpdatedAckFrequencyFrame();
+    EXPECT_EQ(frame.ack_eliciting_threshold, test_case.expected_threshold)
+        << "cwnd_packets=" << test_case.cwnd_packets;
+    EXPECT_EQ(frame.reordering_threshold, kDefaultPacketReorderingThreshold);
+  }
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       BuildAckFrequencyFrameCwndScalingAff4) {
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF4});
+  manager_.SetFromConfig(config);
+  manager_.SetHandshakeConfirmed();
+
+  struct TestCase {
+    QuicPacketCount cwnd_packets;
+    uint64_t expected_threshold;
+  };
+  static constexpr TestCase kTestCases[] = {
+      {0, 0},  {1, 0},  {3, 0},   {4, 0},   {7, 0},    {8, 1},
+      {11, 1}, {12, 2}, {15, 2},  {16, 3},  {19, 3},   {32, 7},
+      {39, 8}, {40, 9}, {79, 18}, {80, 19}, {200, 19},
+  };
+  for (const TestCase& test_case : kTestCases) {
+    EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+        .WillOnce(Return(test_case.cwnd_packets * kDefaultTCPMSS));
+    QuicAckFrequencyFrame frame = manager_.GetUpdatedAckFrequencyFrame();
+    EXPECT_EQ(frame.ack_eliciting_threshold, test_case.expected_threshold)
+        << "cwnd_packets=" << test_case.cwnd_packets;
+    EXPECT_EQ(frame.reordering_threshold, kDefaultPacketReorderingThreshold);
+  }
+}
+
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       BuildAckFrequencyFrameSmoothedRttAndBounds) {
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(32 * kDefaultTCPMSS));
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/0);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  manager_.SetFromConfig(config);
+  manager_.SetHandshakeConfirmed();
+
+  auto* rtt_stats = const_cast<RttStats*>(manager_.GetRttStats());
+  // Sub-ms intra-DC RTT is clamped to kAlarmGranularity (1 ms), not 5 ms.
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMicroseconds(400),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  EXPECT_EQ(manager_.GetUpdatedAckFrequencyFrame().requested_max_ack_delay,
+            kAlarmGranularity);
+
+  // Delays between kAlarmGranularity (1 ms) and 5 ms are preserved unclamped.
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(8),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  EXPECT_EQ(manager_.GetUpdatedAckFrequencyFrame().requested_max_ack_delay,
+            QuicTime::Delta::FromMilliseconds(2));
+
+  // Verify smoothed_rtt (not min_rtt) is used.
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(80),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(160),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  ASSERT_NE(rtt_stats->SmoothedOrInitialRtt(), rtt_stats->min_rtt());
+  EXPECT_EQ(manager_.GetUpdatedAckFrequencyFrame().requested_max_ack_delay,
+            rtt_stats->SmoothedOrInitialRtt() * kPeerAckDecimationDelay);
+
+  // Verify peer_min_ack_delay_ floor (2 ms, not 5 ms) and upper bound (< 2^14
+  // ms).
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/2);
+  manager_.SetFromConfig(config);
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMicroseconds(400),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  EXPECT_EQ(manager_.GetUpdatedAckFrequencyFrame().requested_max_ack_delay,
+            QuicTime::Delta::FromMilliseconds(2));
+
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(100000),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  EXPECT_EQ(manager_.GetUpdatedAckFrequencyFrame().requested_max_ack_delay,
+            QuicTime::Delta::FromMilliseconds(1u << 14) -
+                QuicTime::Delta::FromMicroseconds(1));
+}
 
 TEST_F(QuicSentPacketManagerTest, SmoothedRttIgnoreAckDelay) {
   QuicConfig config;
@@ -3372,38 +3690,135 @@ TEST_F(QuicSentPacketManagerMultiplePacketNumberSpacesTest,
   EXPECT_EQ(kTestRTT, manager_.GetRttStats()->latest_rtt());
 }
 
-// TODO(b/389762349): Re-enable these tests when sending AckFrequency is
-// restored.
-#if 0
-TEST_F(QuicSentPacketManagerTest, BuildAckFrequencyFrameWithSRTT) {
-  SetQuicReloadableFlag(quic_can_send_ack_frequency, true);
+TEST_F(QuicSentPacketManagerAckFrequencyTest,
+       MaybeGetUpdatedAckFrequencyFrameCadenceAndReordering) {
   EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
   EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
   QuicConfig config;
   QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
-  QuicTagVector quic_tag_vector;
-  quic_tag_vector.push_back(kAFF1);  // SRTT enabling tag.
-  QuicConfigPeer::SetReceivedConnectionOptions(&config, quic_tag_vector);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
   manager_.SetFromConfig(config);
   manager_.SetHandshakeConfirmed();
 
-  // Set up RTTs.
   auto* rtt_stats = const_cast<RttStats*>(manager_.GetRttStats());
-  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(80),
-                       /*ack_delay=*/QuicTime::Delta::Zero(),
-                       /*now=*/QuicTime::Zero());
-  // Make sure srtt and min_rtt are different.
-  rtt_stats->UpdateRtt(
-      QuicTime::Delta::FromMilliseconds(160),
-      /*ack_delay=*/QuicTime::Delta::Zero(),
-      /*now=*/QuicTime::Zero() + QuicTime::Delta::FromMilliseconds(24));
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(40),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
 
-  auto frame = manager_.GetUpdatedAckFrequencyFrame();
-  EXPECT_EQ(frame.requested_max_ack_delay,
-            std::max(rtt_stats->SmoothedOrInitialRtt() * 0.25,
-                     QuicTime::Delta::FromMilliseconds(1u)));
+  // 1. First call sends immediately; immediate repeat call is suppressed.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(32 * kDefaultTCPMSS));
+  std::optional<QuicAckFrequencyFrame> frame =
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->ack_eliciting_threshold, 3u);
+  EXPECT_EQ(frame->requested_max_ack_delay,
+            QuicTime::Delta::FromMilliseconds(10));
+  EXPECT_EQ(frame->reordering_threshold, 3u);
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+
+  // 2. >= 25% ack_eliciting_threshold change is suppressed before 1 SRTT and
+  // sent at >= 1 SRTT, whereas < 25% change does not trigger an update.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(48 * kDefaultTCPMSS));
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(39));
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  frame = manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->ack_eliciting_threshold, 5u);
+
+  // Increasing threshold from 5 to 6 (20% < 25%) does not trigger an update.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(56 * kDefaultTCPMSS));
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(40));
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+
+  // Increasing threshold from 5 to 7 (40% >= 25%) triggers an update.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(64 * kDefaultTCPMSS));
+  frame = manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->ack_eliciting_threshold, 7u);
+
+  // Increasing threshold to 17, then reaching the cap of 19 (< 25% change from
+  // 17) still triggers an update once, and does not repeat at 19.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(144 * kDefaultTCPMSS));
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(40));
+  frame = manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->ack_eliciting_threshold, 17u);
+
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(160 * kDefaultTCPMSS));
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(40));
+  frame = manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->ack_eliciting_threshold, 19u);
+
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(40));
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+
+  // 3. < 25% max_ack_delay change does not trigger an update even after 1 SRTT,
+  // whereas >= 25% change triggers once >= 1 SRTT has elapsed.
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(48),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(50));
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+
+  rtt_stats->OnConnectionMigration();
+  rtt_stats->UpdateRtt(QuicTime::Delta::FromMilliseconds(50),
+                       /*ack_delay=*/QuicTime::Delta::Zero(), clock_.Now());
+  EXPECT_TRUE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+
+  // 4. Packet reordering threshold change is also rate-limited to 1 per SRTT.
+  SendDataPacket(1, ENCRYPTION_FORWARD_SECURE);
+  SendDataPacket(2, ENCRYPTION_FORWARD_SECURE);
+  SendDataPacket(3, ENCRYPTION_FORWARD_SECURE);
+  SendDataPacket(4, ENCRYPTION_FORWARD_SECURE);
+
+  // Ack packet 4 so packet 1 is declared lost by packet threshold (3).
+  ExpectAckAndLoss(/*rtt_updated=*/true, /*largest_observed=*/4,
+                   /*lost_packet=*/1);
+  EXPECT_CALL(notifier_, OnFrameLost(_));
+  manager_.OnAckFrameStart(QuicPacketNumber(4), QuicTime::Delta::Zero(),
+                           clock_.Now());
+  manager_.OnAckRange(QuicPacketNumber(4), QuicPacketNumber(5));
+  EXPECT_EQ(PACKETS_NEWLY_ACKED,
+            manager_.OnAckFrameEnd(clock_.Now(), QuicPacketNumber(1),
+                                   ENCRYPTION_FORWARD_SECURE, kEmptyCounts));
+
+  // Late ACK for packets 1..4 triggers SpuriousLossDetected -> threshold = 4.
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _));
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  manager_.OnAckFrameStart(QuicPacketNumber(4), QuicTime::Delta::Zero(),
+                           clock_.Now());
+  manager_.OnAckRange(QuicPacketNumber(1), QuicPacketNumber(5));
+  EXPECT_EQ(PACKETS_NEWLY_ACKED,
+            manager_.OnAckFrameEnd(clock_.Now(), QuicPacketNumber(2),
+                                   ENCRYPTION_FORWARD_SECURE, kEmptyCounts));
+
+  // Suppressed before 1 SRTT, then sent once >= 1 SRTT has elapsed.
+  EXPECT_FALSE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
+  clock_.AdvanceTime(rtt_stats->SmoothedOrInitialRtt());
+  frame = manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->reordering_threshold, 4u);
+
+  // 5. Connection migration resets state so a fresh frame is sent immediately.
+  EXPECT_CALL(*send_algorithm_, OnConnectionMigration());
+  manager_.OnConnectionMigration(/*reset_send_algorithm=*/false);
+  EXPECT_TRUE(
+      manager_.MaybeGetUpdatedAckFrequencyFrame(clock_.Now()).has_value());
 }
-#endif
 
 TEST_F(QuicSentPacketManagerTest, SetInitialRtt) {
   // Upper bounds.

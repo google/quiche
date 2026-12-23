@@ -260,6 +260,11 @@ class QUICHE_EXPORT QuicSentPacketManager {
 
   QuicAckFrequencyFrame GetUpdatedAckFrequencyFrame() const;
 
+  // Returns an updated AckFrequencyFrame if one should be sent at |now|, and
+  // records it as sent.
+  std::optional<QuicAckFrequencyFrame> MaybeGetUpdatedAckFrequencyFrame(
+      QuicTime now);
+
   // Called when the retransmission timer expires and returns the retransmission
   // mode.
   RetransmissionTimeoutMode OnRetransmissionTimeout();
@@ -520,9 +525,27 @@ class QUICHE_EXPORT QuicSentPacketManager {
   // packets sent by QUIC, but excludes UDP headers and above).
   float GetOverheadEstimate() const;
 
+  // Returns true if the quic_can_send_ack_frequency2 reloadable flag was
+  // enabled when this manager was constructed.
+  bool ack_frequency_flag_enabled() const { return can_send_ack_frequency_; }
+
+  // Returns true if the reloadable flag is enabled and the peer advertised the
+  // min_ack_delay transport parameter (supporting ACK_FREQUENCY and
+  // IMMEDIATE_ACK frames).
+  bool PeerSupportsAckFrequency() const {
+    return can_send_ack_frequency_ && !peer_min_ack_delay_.IsInfinite();
+  }
+
  private:
   friend class test::QuicConnectionPeer;
   friend class test::QuicSentPacketManagerPeer;
+
+  enum class AckFrequencyMode : uint8_t {
+    kDisabled,
+    kAff4,
+    kAff6,
+    kAff8,
+  };
 
   // Returns true if up to two probe packets should be sent when the PTO fires.
   // This applies when PTO2 was negotiated, IETF PTO is in use, and the
@@ -621,6 +644,11 @@ class QUICHE_EXPORT QuicSentPacketManager {
   void OnAckFrequencyFrameAcked(
       const QuicAckFrequencyFrame& ack_frequency_frame);
 
+  // Configures |ack_frequency_mode_| and |use_transport_max_ack_delay_for_pto_|
+  // from |connection_options| when |can_send_ack_frequency_| is true (AFF4,
+  // AFF6, or AFF8 in that precedence order, plus AFFP).
+  void MaybeSetAckFrequencyMode(const QuicTagVector& connection_options);
+
   // Checks if newly reported ECN counts are valid given what has been reported
   // in the past. |space| is the packet number space the counts apply to.
   // |ecn_counts| is what the peer reported. |newly_acked_ect0| and
@@ -707,8 +735,18 @@ class QUICHE_EXPORT QuicSentPacketManager {
   // AckFrequencyFrame.
   QuicTime::Delta peer_min_ack_delay_ = QuicTime::Delta::Infinite();
 
-  // Use smoothed RTT for computing max_ack_delay in AckFrequency frame.
-  bool use_smoothed_rtt_in_ack_delay_ = false;
+  const bool can_send_ack_frequency_ =
+      GetQuicReloadableFlag(quic_can_send_ack_frequency2);
+  AckFrequencyMode ack_frequency_mode_ = AckFrequencyMode::kDisabled;
+  // If true and ACK_FREQUENCY is enabled, the PTO uses at least
+  // |transport_peer_max_ack_delay_|, even if a smaller max_ack_delay was
+  // requested via ACK_FREQUENCY. Set by the AFFP connection option.
+  bool use_transport_max_ack_delay_for_pto_ = false;
+  // The peer's max_ack_delay transport parameter, or the default if absent.
+  QuicTime::Delta transport_peer_max_ack_delay_ =
+      QuicTime::Delta::FromMilliseconds(kDefaultPeerDelayedAckTimeMs);
+  std::optional<QuicAckFrequencyFrame> last_sent_ack_frequency_frame_;
+  QuicTime last_ack_frequency_sent_time_ = QuicTime::Zero();
 
   // The history of outstanding max_ack_delays sent to peer. Outstanding means
   // a max_ack_delay is sent as part of the last acked AckFrequencyFrame or

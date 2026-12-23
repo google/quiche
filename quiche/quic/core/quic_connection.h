@@ -2085,6 +2085,11 @@ class QUICHE_EXPORT QuicConnection
   // coalesced packet.
   void MaybeCoalescePingOfLowerSpace();
 
+  // Bundles an IMMEDIATE_ACK frame if a new stream FIN was sent in the current
+  // ScopedPacketFlusher, the peer supports ACK_FREQUENCY, and there is no other
+  // data to send. Used with the AFFT connection option.
+  void MaybeBundleImmediateAckWithTailFin();
+
   // Tries to coalesce a 1-RTT PING with a HANDSHAKE retransmission or PTO probe
   // when no 1-RTT packet is already coalesced, so the peer responds with a
   // 1-RTT ACK even if it has already discarded its HANDSHAKE keys. Only called
@@ -2630,12 +2635,6 @@ class QUICHE_EXPORT QuicConnection
   bool coalescing_done_ : 1 = false;
   // Indicate whether any ENCRYPTION_HANDSHAKE packet has been sent.
   bool handshake_packet_sent_ : 1 = false;
-  // Indicate whether to send an AckFrequencyFrame upon handshake completion.
-  // The AckFrequencyFrame sent will updates client's max_ack_delay, which if
-  // chosen properly can reduce the CPU and bandwidth usage for ACK frames.
-  bool send_ack_frequency_on_handshake_completion_ : 1 = false;
-  // Indicate whether AckFrequency frame has been sent.
-  bool ack_frequency_sent_ : 1 = false;
   // True if a 0-RTT decrypter was or is installed at some point in the
   // connection's lifetime.
   bool had_zero_rtt_decrypter_ : 1 = false;
@@ -2643,6 +2642,16 @@ class QUICHE_EXPORT QuicConnection
   bool have_decrypted_first_one_rtt_packet_ : 1 = false;
   // True if we are currently processing OnRetransmissionTimeout.
   bool in_probe_time_out_ : 1 = false;
+  // True if the next created 1-RTT packet in this PTO should bundle an
+  // IMMEDIATE_ACK frame.
+  bool bundle_immediate_ack_ : 1 = false;
+  // True if the AFFT connection option is enabled and the peer advertised
+  // min_ack_delay, in which case an IMMEDIATE_ACK is bundled with a stream FIN
+  // when there is no other data to send.
+  bool send_immediate_ack_with_tail_fin_ : 1 = false;
+  // True if a new stream FIN was sent within the current ScopedPacketFlusher
+  // and `send_immediate_ack_with_tail_fin_` is true.
+  bool tail_fin_sent_in_flusher_ : 1 = false;
   // If true, upon seeing a new client address, validate the client address.
   bool validate_client_addresses_ : 1 = false;
   // If SCONE is enabled, maybe send a SCONE packet.

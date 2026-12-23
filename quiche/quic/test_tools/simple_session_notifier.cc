@@ -167,8 +167,7 @@ void SimpleSessionNotifier::WriteOrBufferPing() {
 void SimpleSessionNotifier::WriteOrBufferAckFrequency(
     const QuicAckFrequencyFrame& ack_frequency_frame) {
   QUIC_DVLOG(1) << "Writing ACK_FREQUENCY";
-  const bool had_buffered_data =
-      HasBufferedStreamData() || HasBufferedControlFrames();
+  const bool had_buffered_control_frames = HasBufferedControlFrames();
   QuicControlFrameId control_frame_id = ++last_control_frame_id_;
   control_frames_.emplace_back((QuicFrame(
       new QuicAckFrequencyFrame(control_frame_id,
@@ -176,7 +175,7 @@ void SimpleSessionNotifier::WriteOrBufferAckFrequency(
                                 ack_frequency_frame.ack_eliciting_threshold,
                                 ack_frequency_frame.requested_max_ack_delay,
                                 ack_frequency_frame.reordering_threshold))));
-  if (had_buffered_data) {
+  if (had_buffered_control_frames) {
     QUIC_DLOG(WARNING) << "Connection is write blocked";
     return;
   }

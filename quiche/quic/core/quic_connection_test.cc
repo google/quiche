@@ -1756,6 +1756,46 @@ INSTANTIATE_TEST_SUITE_P(QuicConnectionTests, QuicConnectionTest,
                          ::testing::ValuesIn(GetTestParams()),
                          ::testing::PrintToStringParamName());
 
+// Sets quic_can_send_ack_frequency2 to `value` for the lifetime of the object,
+// and restores the previous value on destruction. Used as a base class so the
+// flag is set before the connection, which latches it, is constructed.
+class ScopedCanSendAckFrequencyFlag {
+ public:
+  explicit ScopedCanSendAckFrequencyFlag(bool value = true)
+      : saved_value_(GetQuicReloadableFlag(quic_can_send_ack_frequency2)) {
+    SetQuicReloadableFlag(quic_can_send_ack_frequency2, value);
+  }
+  ~ScopedCanSendAckFrequencyFlag() {
+    SetQuicReloadableFlag(quic_can_send_ack_frequency2, saved_value_);
+  }
+
+ private:
+  const bool saved_value_;
+};
+
+// QuicConnectionTest with quic_can_send_ack_frequency2 enabled.
+class QuicConnectionAckFrequencyTest : public ScopedCanSendAckFrequencyFlag,
+                                       public QuicConnectionTest {};
+
+INSTANTIATE_TEST_SUITE_P(QuicConnectionAckFrequencyTests,
+                         QuicConnectionAckFrequencyTest,
+                         testing::ValuesIn(GetTestParams()),
+                         testing::PrintToStringParamName());
+
+// QuicConnectionTest with quic_can_send_ack_frequency2 disabled.
+class QuicConnectionAckFrequencyDisabledTest
+    : public ScopedCanSendAckFrequencyFlag,
+      public QuicConnectionTest {
+ protected:
+  QuicConnectionAckFrequencyDisabledTest()
+      : ScopedCanSendAckFrequencyFlag(/*value=*/false) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(QuicConnectionAckFrequencyDisabledTests,
+                         QuicConnectionAckFrequencyDisabledTest,
+                         testing::ValuesIn(GetTestParams()),
+                         testing::PrintToStringParamName());
+
 // Regression test for b/372756997.
 TEST_P(QuicConnectionTest, NoNestedCloseConnection) {
   EXPECT_TRUE(connection_.connected());
@@ -13980,10 +14020,86 @@ TEST_P(QuicConnectionTest, CloseConnectionOnIntegrityLimitAcrossKeyPhases) {
   TestConnectionCloseQuicErrorCode(QUIC_AEAD_LIMIT_REACHED);
 }
 
-// TODO(b/389762349): Re-enable these tests when sending AckFrequency is
-// restored.
-#if 0
-TEST_P(QuicConnectionTest, SendAckFrequencyFrame) {
+TEST_P(QuicConnectionAckFrequencyTest, SendOptimalAckFrequencyFrame) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(4 * kDefaultTCPMSS));
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+
+  std::vector<QuicAckFrequencyFrame> sent_frames;
+  EXPECT_CALL(visitor_, SendAckFrequency(_))
+      .WillRepeatedly([this, &sent_frames](const QuicAckFrequencyFrame& frame) {
+        sent_frames.push_back(frame);
+        notifier_.WriteOrBufferAckFrequency(frame);
+      });
+
+  // Handshake completion alone does not send a standalone ACK_FREQUENCY frame.
+  connection_.OnHandshakeComplete();
+  EXPECT_TRUE(sent_frames.empty());
+
+  // First 1-RTT packet immediately bundles ACK_FREQUENCY without waiting 100
+  // packets.
+  writer_->SetWritable();
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, NO_FIN, nullptr);
+  ASSERT_EQ(sent_frames.size(), 1u);
+  EXPECT_EQ(sent_frames[0].ack_eliciting_threshold, 0u);
+  EXPECT_EQ(sent_frames[0].requested_max_ack_delay,
+            QuicTime::Delta::FromMilliseconds(GetDefaultDelayedAckTimeMs()));
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME, STREAM_FRAME));
+
+  // Growing CWND before 1 SRTT elapses does not send another frame.
+  EXPECT_CALL(*send_algorithm_, GetCongestionWindow())
+      .WillRepeatedly(Return(32 * kDefaultTCPMSS));
+  SendStreamDataToPeer(/*id=*/1, "bar", /*offset=*/3, NO_FIN, nullptr);
+  EXPECT_EQ(sent_frames.size(), 1u);
+  EXPECT_THAT(writer_->framer()->frame_types(), ElementsAre(STREAM_FRAME));
+
+  // Once >= 1 SRTT has elapsed, the next 1-RTT packet bundles the updated
+  // ACK_FREQUENCY frame.
+  clock_.AdvanceTime(manager_->GetRttStats()->SmoothedOrInitialRtt());
+  QuicPacketNumber last_packet;
+  SendStreamDataToPeer(/*id=*/1, "baz", /*offset=*/6, NO_FIN, &last_packet);
+  EXPECT_EQ(last_packet, QuicPacketNumber(3));
+  ASSERT_EQ(sent_frames.size(), 2u);
+  EXPECT_EQ(sent_frames[1].ack_eliciting_threshold, 3u);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME, STREAM_FRAME));
+
+  // When PTO fires, an IMMEDIATE_ACK frame is bundled with the PTO probe
+  // instead of skipping a packet number.
+  connection_.GetRetransmissionAlarm()->Fire();
+  EXPECT_EQ(writer_->last_packet_header().packet_number, QuicPacketNumber(4));
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(IMMEDIATE_ACK_FRAME, ACK_FREQUENCY_FRAME));
+
+  // When PTO fires while an APPLICATION_DATA ACK timeout has already expired,
+  // IMMEDIATE_ACK is still bundled with the outgoing ACK.
+  ProcessFramePacketAtLevel(1, QuicFrame(QuicPingFrame()),
+                            ENCRYPTION_FORWARD_SECURE);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(100));
+  connection_.GetRetransmissionAlarm()->Fire();
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              testing::Contains(IMMEDIATE_ACK_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest, ImmediateAckWithTailFin) {
   if (!version().IsIetfQuic()) {
     return;
   }
@@ -13994,6 +14110,7 @@ TEST_P(QuicConnectionTest, SendAckFrequencyFrame) {
 
   QuicConfig config;
   QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8, kAFFT});
   EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
   EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
   EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
@@ -14001,31 +14118,292 @@ TEST_P(QuicConnectionTest, SendAckFrequencyFrame) {
   QuicConnectionPeer::SetAddressValidated(&connection_);
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
   peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
-
+  EXPECT_CALL(visitor_, SendAckFrequency(_))
+      .WillRepeatedly(Invoke(
+          &notifier_, &SimpleSessionNotifier::WriteOrBufferAckFrequency));
   connection_.OnHandshakeComplete();
-
   writer_->SetWritable();
-  QuicPacketCreatorPeer::SetPacketNumber(creator_, 99);
-  // Send packet 100
+
+  // No FIN, no IMMEDIATE_ACK.
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, NO_FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME, STREAM_FRAME));
+
+  // A FIN with more data to send does not bundle an IMMEDIATE_ACK.
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(true));
+  SendStreamDataToPeer(/*id=*/1, "bar", /*offset=*/3, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(), ElementsAre(STREAM_FRAME));
+
+  // A FIN with nothing else to send bundles an IMMEDIATE_ACK.
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(false));
+  SendStreamDataToPeer(/*id=*/5, "baz", /*offset=*/0, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(STREAM_FRAME, IMMEDIATE_ACK_FRAME));
+
+  // A multi-packet stream write ending in FIN also bundles IMMEDIATE_ACK into
+  // the final FIN packet rather than sending a standalone packet.
+  SendStreamDataToPeer(/*id=*/9, std::string(5000, 'a'), /*offset=*/0, FIN,
+                       nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(STREAM_FRAME, IMMEDIATE_ACK_FRAME));
+
+  // When a FIN fills the packet to the exact MTU boundary so IMMEDIATE_ACK
+  // cannot fit, the FIN packet flushes and IMMEDIATE_ACK is sent in the next
+  // packet instead of being dropped.
+  const QuicStreamId exact_mtu_stream_id = 13;
+  const size_t stream_header_size = QuicFramer::GetMinStreamFrameSize(
+      connection_.transport_version(), exact_mtu_stream_id, /*offset=*/0,
+      /*last_frame_in_packet=*/true, /*data_length=*/0);
+  const size_t exact_mtu_payload_size =
+      creator_->BytesFree() - stream_header_size;
+  const uint32_t packets_before = writer_->packets_write_attempts();
+  SendStreamDataToPeer(exact_mtu_stream_id,
+                       std::string(exact_mtu_payload_size, 'b'), /*offset=*/0,
+                       FIN, nullptr);
+  EXPECT_EQ(writer_->packets_write_attempts(), packets_before + 2);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(PADDING_FRAME, IMMEDIATE_ACK_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyDisabledTest,
+       NoImmediateAckWithTailFinWhenFlagDisabled) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  // Even if the flag flips to true after construction, QuicConnection uses the
+  // latched value from QuicSentPacketManager and keeps kAFFT/kAFF8 off.
+  SetQuicReloadableFlag(quic_can_send_ack_frequency2, true);
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8, kAFFT});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  EXPECT_CALL(*send_algorithm_, ApplyConnectionOptions(_));
+  connection_.ApplyConnectionOptions({kAFF8, kAFFT});
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(false));
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(), ElementsAre(STREAM_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest, NoImmediateAckWithTailFinWithoutAfft) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+  EXPECT_CALL(visitor_, SendAckFrequency(_))
+      .WillRepeatedly(Invoke(
+          &notifier_, &SimpleSessionNotifier::WriteOrBufferAckFrequency));
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME, STREAM_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest,
+       RetransmitLostAckFrequencyFrameStandalone) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  // SendAckFrequency is called once on initial bundle, and not called again
+  // when retransmitting the lost control frame standalone.
+  EXPECT_CALL(visitor_, SendAckFrequency(_))
+      .Times(1)
+      .WillOnce(Invoke(&notifier_,
+                       &SimpleSessionNotifier::WriteOrBufferAckFrequency));
+  QuicConnectionPeer::SendPing(&connection_);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME, PING_FRAME));
+
+  // Mark packet 1 lost; PING is not retransmitted on loss, so ACK_FREQUENCY is
+  // retransmitted standalone without generating a new ACK_FREQUENCY frame.
+  QuicSentPacketManagerPeer::MarkForRetransmission(manager_, 1,
+                                                   LOSS_RETRANSMISSION);
+  connection_.OnCanWrite();
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(ACK_FREQUENCY_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest, ImmediateAckWithTailFinStandaloneAfft) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  // kAFFT without AFF4/AFF6/AFF8 still bundles IMMEDIATE_ACK with the tail FIN
+  // when the peer advertised min_ack_delay.
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFFT});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(false));
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(STREAM_FRAME, IMMEDIATE_ACK_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest,
+       ImmediateAckWithTailFinApplyConnectionOptionsBeforeSetFromConfig) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  // Applying kAFFT before SetFromConfig establishes peer_min_ack_delay still
+  // enables tail-FIN IMMEDIATE_ACK bundling (including for multi-packet fast
+  // path writes) once SetFromConfig runs.
+  EXPECT_CALL(*send_algorithm_, ApplyConnectionOptions(_));
+  connection_.ApplyConnectionOptions({kAFFT});
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(false));
+  SendStreamDataToPeer(/*id=*/1, std::string(5000, 'a'), /*offset=*/0, FIN,
+                       nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              ElementsAre(STREAM_FRAME, IMMEDIATE_ACK_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest,
+       NoImmediateAckWithTailFinWithoutPeerMinAckDelay) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  // kAFFT is ignored when the peer did not send the min_ack_delay transport
+  // parameter.
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFFT});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
+  EXPECT_CALL(visitor_, WillingAndAbleToWrite()).WillRepeatedly(Return(false));
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, FIN, nullptr);
+  EXPECT_THAT(writer_->framer()->frame_types(), ElementsAre(STREAM_FRAME));
+}
+
+TEST_P(QuicConnectionAckFrequencyTest,
+       ImmediateAckOnPtoTruncatesLargeAckFrame) {
+  if (!version().IsIetfQuic()) {
+    return;
+  }
+  set_perspective(Perspective::IS_SERVER);
+  EXPECT_CALL(*send_algorithm_, OnCongestionEvent(_, _, _, _, _, _, _))
+      .Times(AnyNumber());
+  EXPECT_CALL(*send_algorithm_, OnPacketSent(_, _, _, _, _)).Times(AnyNumber());
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
+  EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
+  EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
+  EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
+  connection_.SetFromConfig(config);
+  QuicConnectionPeer::SetAddressValidated(&connection_);
+  connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
+  peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
+  EXPECT_CALL(visitor_, SendAckFrequency(_))
+      .WillRepeatedly(Invoke(
+          &notifier_, &SimpleSessionNotifier::WriteOrBufferAckFrequency));
+  connection_.OnHandshakeComplete();
+  writer_->SetWritable();
+
   SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, NO_FIN, nullptr);
 
-  QuicAckFrequencyFrame captured_frame;
-  EXPECT_CALL(visitor_, SendAckFrequency(_))
-      .WillOnce([&captured_frame](const QuicAckFrequencyFrame& frame) {
-        captured_frame = frame;
-      });
-  // Send packet 101.
-  SendStreamDataToPeer(/*id=*/1, "bar", /*offset=*/3, NO_FIN, nullptr);
+  // Receive >200 disjoint packets while write-blocked so a pending ACK builds
+  // up more ACK ranges than fit in a single MTU packet.
+  EXPECT_CALL(visitor_, OnWriteBlocked()).Times(AnyNumber());
+  writer_->SetWriteBlocked();
+  for (uint64_t pn = 1; pn <= 500; pn += 2) {
+    ProcessFramePacketAtLevel(pn, QuicFrame(QuicPingFrame()),
+                              ENCRYPTION_FORWARD_SECURE);
+  }
+  writer_->SetWritable();
 
-  EXPECT_EQ(captured_frame.ack_eliciting_threshold, 9u);
-  EXPECT_EQ(captured_frame.requested_max_ack_delay,
-            QuicTime::Delta::FromMilliseconds(GetDefaultDelayedAckTimeMs()));
-
-  // Sending packet 102 does not trigger sending another AckFrequencyFrame.
-  SendStreamDataToPeer(/*id=*/1, "baz", /*offset=*/6, NO_FIN, nullptr);
+  // Firing PTO bundles IMMEDIATE_ACK before the truncated ACK frame in the same
+  // packet.
+  connection_.GetRetransmissionAlarm()->Fire();
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              testing::IsSupersetOf({IMMEDIATE_ACK_FRAME, ACK_FRAME}));
 }
 
-TEST_P(QuicConnectionTest, SendAckFrequencyFrameUponHandshakeCompletion) {
+TEST_P(QuicConnectionAckFrequencyTest,
+       ImmediateAckOnPtoSkipsPacketNumberWithFlowLabelBlackholeAvoidance) {
   if (!version().IsIetfQuic()) {
     return;
   }
@@ -14036,31 +14414,33 @@ TEST_P(QuicConnectionTest, SendAckFrequencyFrameUponHandshakeCompletion) {
 
   QuicConfig config;
   QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
-  QuicTagVector quic_tag_vector;
-  // Enable sending AckFrequency upon handshake completion.
-  quic_tag_vector.push_back(kAFF2);
-  QuicConfigPeer::SetReceivedConnectionOptions(&config, quic_tag_vector);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
   EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
   EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
   EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
   connection_.SetFromConfig(config);
+  connection_.EnableBlackholeAvoidanceViaFlowLabel();
   QuicConnectionPeer::SetAddressValidated(&connection_);
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
   peer_creator_.set_encryption_level(ENCRYPTION_FORWARD_SECURE);
-
-  QuicAckFrequencyFrame captured_frame;
   EXPECT_CALL(visitor_, SendAckFrequency(_))
-      .WillOnce([&captured_frame](const QuicAckFrequencyFrame& frame) {
-        captured_frame = frame;
-      });
-
+      .WillRepeatedly(Invoke(
+          &notifier_, &SimpleSessionNotifier::WriteOrBufferAckFrequency));
   connection_.OnHandshakeComplete();
+  writer_->SetWritable();
 
-  EXPECT_EQ(captured_frame.ack_eliciting_threshold, 1u);
-  EXPECT_EQ(captured_frame.requested_max_ack_delay,
-            QuicTime::Delta::FromMilliseconds(GetDefaultDelayedAckTimeMs()));
+  QuicPacketNumber last_packet;
+  SendStreamDataToPeer(/*id=*/1, "foo", /*offset=*/0, NO_FIN, &last_packet);
+  EXPECT_EQ(last_packet, QuicPacketNumber(1));
+
+  // When flow-label blackhole avoidance is enabled, firing PTO both bundles
+  // IMMEDIATE_ACK and skips 1 packet number so the peer recognizes the PTO gap
+  // and rotates its return-path flow label.
+  connection_.GetRetransmissionAlarm()->Fire();
+  EXPECT_EQ(writer_->last_packet_header().packet_number, QuicPacketNumber(3));
+  EXPECT_THAT(writer_->framer()->frame_types(),
+              testing::Contains(IMMEDIATE_ACK_FRAME));
 }
-#endif
 
 TEST_P(QuicConnectionTest, FastRecoveryOfLostServerHello) {
   if (!connection_.SupportsMultiplePacketNumberSpaces()) {
@@ -15070,11 +15450,8 @@ TEST_P(QuicConnectionTest, PeerMigrateBeforeHandshakeConfirm) {
   EXPECT_FALSE(connection_.connected());
 }
 
-// TODO(b/389762349): Re-enable these tests when sending AckFrequency is
-// restored.
-#if 0
 // Regression test for b/175685916
-TEST_P(QuicConnectionTest, TryToFlushAckWithAckQueued) {
+TEST_P(QuicConnectionAckFrequencyTest, TryToFlushAckWithAckQueued) {
   if (!version().IsIetfQuic()) {
     return;
   }
@@ -15082,13 +15459,13 @@ TEST_P(QuicConnectionTest, TryToFlushAckWithAckQueued) {
 
   QuicConfig config;
   QuicConfigPeer::SetReceivedMinAckDelayMs(&config, /*min_ack_delay_ms=*/1);
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kAFF8});
   EXPECT_CALL(*send_algorithm_, SetFromConfig(_, _));
   EXPECT_CALL(*send_algorithm_, EnableECT1()).WillOnce(Return(false));
   EXPECT_CALL(*send_algorithm_, EnableECT0()).WillOnce(Return(false));
   connection_.SetFromConfig(config);
   connection_.SetDefaultEncryptionLevel(ENCRYPTION_FORWARD_SECURE);
   connection_.OnHandshakeComplete();
-  QuicPacketCreatorPeer::SetPacketNumber(creator_, 200);
 
   EXPECT_CALL(visitor_, OnStreamFrame(_)).Times(1);
   ProcessDataPacketAtLevel(1, !kHasStopWaiting, ENCRYPTION_FORWARD_SECURE);
@@ -15099,7 +15476,6 @@ TEST_P(QuicConnectionTest, TryToFlushAckWithAckQueued) {
                        &SimpleSessionNotifier::WriteOrBufferAckFrequency));
   QuicConnectionPeer::SendPing(&connection_);
 }
-#endif
 
 TEST_P(QuicConnectionTest, PathChallengeBeforePeerIpAddressChangeAtServer) {
   set_perspective(Perspective::IS_SERVER);

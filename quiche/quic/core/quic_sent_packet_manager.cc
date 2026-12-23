@@ -83,6 +83,43 @@ constexpr float kDefaultOverhead = 0.05f;
 constexpr QuicByteCount kMinBytesForOverheadMeasurement =
     kDefaultMaxPacketSize * 20;
 
+// Returns true if |new_frame| differs enough from |previous_frame| to warrant
+// sending a new ACK_FREQUENCY frame (any reordering_threshold change, >= 25%
+// change in ack_eliciting_threshold or reaching its cap, or >= 25% change in
+// requested_max_ack_delay).
+bool ShouldSendUpdatedAckFrequencyFrame(
+    const QuicAckFrequencyFrame& previous_frame,
+    const QuicAckFrequencyFrame& new_frame) {
+  if (new_frame.reordering_threshold != previous_frame.reordering_threshold) {
+    return true;
+  }
+  if (new_frame.ack_eliciting_threshold !=
+      previous_frame.ack_eliciting_threshold) {
+    const uint64_t threshold_diff =
+        std::max(previous_frame.ack_eliciting_threshold,
+                 new_frame.ack_eliciting_threshold) -
+        std::min(previous_frame.ack_eliciting_threshold,
+                 new_frame.ack_eliciting_threshold);
+    if (threshold_diff * 4 >= previous_frame.ack_eliciting_threshold ||
+        new_frame.ack_eliciting_threshold ==
+            kMaxRetransmittablePacketsBeforeAck - 1) {
+      return true;
+    }
+  }
+  if (new_frame.requested_max_ack_delay !=
+      previous_frame.requested_max_ack_delay) {
+    const QuicTime::Delta delay_diff =
+        std::max(previous_frame.requested_max_ack_delay,
+                 new_frame.requested_max_ack_delay) -
+        std::min(previous_frame.requested_max_ack_delay,
+                 new_frame.requested_max_ack_delay);
+    if (delay_diff * 4 >= previous_frame.requested_max_ack_delay) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 #define ENDPOINT                                                         \
@@ -142,11 +179,17 @@ void QuicSentPacketManager::SetFromConfig(const QuicConfig& config) {
   if (config.HasReceivedMaxAckDelayMs()) {
     peer_max_ack_delay_ =
         QuicTime::Delta::FromMilliseconds(config.ReceivedMaxAckDelayMs());
+    transport_peer_max_ack_delay_ = peer_max_ack_delay_;
   }
-  // TODO(b/389762349): set peer_min_ack_delay_ if
-  // config.HasReceivedMinAckDelayDraft14Us(). Set
-  // use_smoothed_rtt_in_ack_delay_ based on
-  // config.HasClientSentConnectionOption(kAFF1, perspective).
+  if (can_send_ack_frequency_) {
+    if (config.HasReceivedMinAckDelayDraft14Us()) {
+      QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 1, 8);
+      peer_min_ack_delay_ = QuicTime::Delta::FromMicroseconds(
+          config.ReceivedMinAckDelayDraft14Us());
+    }
+    MaybeSetAckFrequencyMode(
+        config.ClientRequestedIndependentOptions(perspective));
+  }
   if (config.HasClientSentConnectionOption(kMAD0, perspective)) {
     ignore_ack_delay_ = true;
   }
@@ -287,6 +330,8 @@ void QuicSentPacketManager::ApplyConnectionOptions(
   if (cc_type.has_value()) {
     SetSendAlgorithm(*cc_type);
   }
+
+  MaybeSetAckFrequencyMode(connection_options);
 
   send_algorithm_->ApplyConnectionOptions(connection_options);
 }
@@ -685,8 +730,30 @@ void QuicSentPacketManager::MarkPacketHandled(QuicPacketNumber packet_number,
   info->state = ACKED;
 }
 
+void QuicSentPacketManager::MaybeSetAckFrequencyMode(
+    const QuicTagVector& connection_options) {
+  if (!can_send_ack_frequency_) {
+    return;
+  }
+  if (ContainsQuicTag(connection_options, kAFFP)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 5, 8);
+    use_transport_max_ack_delay_for_pto_ = true;
+  }
+  if (ContainsQuicTag(connection_options, kAFF4)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 2, 8);
+    ack_frequency_mode_ = AckFrequencyMode::kAff4;
+  } else if (ContainsQuicTag(connection_options, kAFF6)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 3, 8);
+    ack_frequency_mode_ = AckFrequencyMode::kAff6;
+  } else if (ContainsQuicTag(connection_options, kAFF8)) {
+    QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 4, 8);
+    ack_frequency_mode_ = AckFrequencyMode::kAff8;
+  }
+}
+
 bool QuicSentPacketManager::CanSendAckFrequency() const {
-  return !peer_min_ack_delay_.IsInfinite() && handshake_finished_;
+  return ack_frequency_mode_ != AckFrequencyMode::kDisabled &&
+         !peer_min_ack_delay_.IsInfinite() && handshake_finished_;
 }
 
 QuicAckFrequencyFrame QuicSentPacketManager::GetUpdatedAckFrequencyFrame()
@@ -698,19 +765,61 @@ QuicAckFrequencyFrame QuicSentPacketManager::GetUpdatedAckFrequencyFrame()
     return frame;
   }
 
-  frame.ack_eliciting_threshold = kMaxRetransmittablePacketsBeforeAck - 1;
-  auto rtt = use_smoothed_rtt_in_ack_delay_ ? rtt_stats_.SmoothedOrInitialRtt()
-                                            : rtt_stats_.MinOrInitialRtt();
-  frame.requested_max_ack_delay = rtt * kPeerAckDecimationDelay;
+  const QuicPacketCount cwnd_packets =
+      send_algorithm_->GetCongestionWindow() / kDefaultTCPMSS;
+  uint64_t raw_max_packets_before_ack = 1;
+  switch (ack_frequency_mode_) {
+    case AckFrequencyMode::kAff4:
+      raw_max_packets_before_ack = cwnd_packets / 4;
+      break;
+    case AckFrequencyMode::kAff6:
+      raw_max_packets_before_ack = (cwnd_packets + 3) / 6;
+      break;
+    case AckFrequencyMode::kAff8:
+      raw_max_packets_before_ack = (cwnd_packets + 7) / 8;
+      break;
+    case AckFrequencyMode::kDisabled:
+      QUICHE_NOTREACHED();
+      break;
+  }
+  const uint64_t max_packets_before_ack = std::clamp<uint64_t>(
+      raw_max_packets_before_ack, 1, kMaxRetransmittablePacketsBeforeAck);
+  frame.ack_eliciting_threshold = max_packets_before_ack - 1;
+
   frame.requested_max_ack_delay =
-      std::max(frame.requested_max_ack_delay, peer_min_ack_delay_);
-  // TODO(haoyuewang) Remove this once kDefaultMinAckDelayTimeMs is updated to
-  // 5 ms on the client side.
-  frame.requested_max_ack_delay =
-      std::max(frame.requested_max_ack_delay,
-               QuicTime::Delta::FromMilliseconds(kDefaultMinAckDelayTimeMs));
+      rtt_stats_.SmoothedOrInitialRtt() * kPeerAckDecimationDelay;
+  frame.requested_max_ack_delay = std::max(
+      {frame.requested_max_ack_delay, peer_min_ack_delay_, kAlarmGranularity});
+  frame.requested_max_ack_delay = std::min(
+      frame.requested_max_ack_delay,
+      kMaxAckFrequencyMaxAckDelay - QuicTime::Delta::FromMicroseconds(1));
   frame.reordering_threshold =
       uber_loss_algorithm_.GetPacketReorderingThreshold();
+  return frame;
+}
+
+std::optional<QuicAckFrequencyFrame>
+QuicSentPacketManager::MaybeGetUpdatedAckFrequencyFrame(QuicTime now) {
+  if (!CanSendAckFrequency()) {
+    return std::nullopt;
+  }
+
+  // Fast path: send at most one ACK_FREQUENCY frame per SRTT.
+  if (last_sent_ack_frequency_frame_.has_value() &&
+      now < last_ack_frequency_sent_time_ + rtt_stats_.SmoothedOrInitialRtt()) {
+    return std::nullopt;
+  }
+
+  QuicAckFrequencyFrame frame = GetUpdatedAckFrequencyFrame();
+  if (last_sent_ack_frequency_frame_.has_value() &&
+      !ShouldSendUpdatedAckFrequencyFrame(*last_sent_ack_frequency_frame_,
+                                          frame)) {
+    return std::nullopt;
+  }
+
+  QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 6, 8);
+  last_sent_ack_frequency_frame_ = frame;
+  last_ack_frequency_sent_time_ = now;
   return frame;
 }
 
@@ -1233,12 +1342,16 @@ const QuicTime::Delta QuicSentPacketManager::GetProbeTimeoutDelay(
                     QuicTime::Delta::FromMilliseconds(kMinHandshakeTimeoutMs)) *
            (1 << consecutive_pto_count_);
   }
+  QuicTime::Delta max_ack_delay = peer_max_ack_delay_;
+  if (use_transport_max_ack_delay_for_pto_ &&
+      ack_frequency_mode_ != AckFrequencyMode::kDisabled) {
+    max_ack_delay = std::max(max_ack_delay, transport_peer_max_ack_delay_);
+  }
   QuicTime::Delta pto_delay =
       rtt_stats_.smoothed_rtt() +
       std::max(kPtoRttvarMultiplier * rtt_stats_.mean_deviation(),
                kAlarmGranularity) +
-      (ShouldAddMaxAckDelay(space) ? peer_max_ack_delay_
-                                   : QuicTime::Delta::Zero());
+      (ShouldAddMaxAckDelay(space) ? max_ack_delay : QuicTime::Delta::Zero());
   return pto_delay * (1 << consecutive_pto_count_);
 }
 
@@ -1289,6 +1402,8 @@ std::unique_ptr<SendAlgorithmInterface>
 QuicSentPacketManager::OnConnectionMigration(bool reset_send_algorithm) {
   consecutive_pto_count_ = 0;
   rtt_stats_.OnConnectionMigration();
+  last_sent_ack_frequency_frame_.reset();
+  last_ack_frequency_sent_time_ = QuicTime::Zero();
   if (!reset_send_algorithm) {
     send_algorithm_->OnConnectionMigration();
     return nullptr;
@@ -1712,6 +1827,14 @@ QuicTime::Delta QuicSentPacketManager::GetPtoDelay() const {
 
 void QuicSentPacketManager::OnAckFrequencyFrameSent(
     const QuicAckFrequencyFrame& ack_frequency_frame) {
+  // Ignore retransmissions of the latest or already-superseded ACK_FREQUENCY
+  // frames so `in_use_sent_ack_delays_` remains strictly increasing by
+  // sequence number.
+  if (!in_use_sent_ack_delays_.empty() &&
+      ack_frequency_frame.sequence_number <=
+          in_use_sent_ack_delays_.back().second) {
+    return;
+  }
   in_use_sent_ack_delays_.emplace_back(
       ack_frequency_frame.requested_max_ack_delay,
       ack_frequency_frame.sequence_number);

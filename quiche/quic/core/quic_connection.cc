@@ -518,6 +518,15 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
   // periodically try to validate ECN after failure, and post-handshakes is as
   // good a time as any.
   sent_packet_manager_.SetFromConfig(config);
+  if (sent_packet_manager_.ack_frequency_flag_enabled()) {
+    if (config.HasClientRequestedIndependentOption(kAFFT, perspective_)) {
+      send_immediate_ack_with_tail_fin_ = true;
+    }
+    if (send_immediate_ack_with_tail_fin_ &&
+        sent_packet_manager_.PeerSupportsAckFrequency()) {
+      packet_creator_.set_dont_flush_fin_packet_in_fast_path(true);
+    }
+  }
   // TODO(martinduke): set_ecn_codepoint() itself calls EnableECT1() and
   // EnableECT0(). Once set_ecn_codepoint() has proven to be safe, this can
   // just call set_ecn_codepoint(ECT0) and (ECT1) without any conditional.
@@ -527,10 +536,6 @@ void QuicConnection::SetFromConfig(const QuicConfig& config) {
     set_ecn_codepoint(ECN_ECT0);
   }
 
-  if (perspective_ == Perspective::IS_SERVER &&
-      config.HasClientSentConnectionOption(kAFF2, perspective_)) {
-    send_ack_frequency_on_handshake_completion_ = true;
-  }
   if (config.HasReceivedBytesForConnectionId() &&
       can_truncate_connection_ids_) {
     packet_creator_.SetServerConnectionIdLength(
@@ -885,6 +890,13 @@ bool QuicConnection::MaybeTestLiveness() {
 void QuicConnection::ApplyConnectionOptions(
     const QuicTagVector& connection_options) {
   sent_packet_manager_.ApplyConnectionOptions(connection_options);
+  if (sent_packet_manager_.ack_frequency_flag_enabled() &&
+      ContainsQuicTag(connection_options, kAFFT)) {
+    send_immediate_ack_with_tail_fin_ = true;
+    if (sent_packet_manager_.PeerSupportsAckFrequency()) {
+      packet_creator_.set_dont_flush_fin_packet_in_fast_path(true);
+    }
+  }
 }
 
 void QuicConnection::OnSendConnectionState(
@@ -2807,7 +2819,15 @@ QuicConsumedData QuicConnection::SendStreamData(QuicStreamId id,
   // a SHLO from the server, leading to two different decrypters at the
   // server.)
   ScopedPacketFlusher flusher(this);
-  return packet_creator_.ConsumeData(id, write_length, offset, state);
+  QuicConsumedData consumed =
+      packet_creator_.ConsumeData(id, write_length, offset, state);
+  if (send_immediate_ack_with_tail_fin_ &&
+      sent_packet_manager_.PeerSupportsAckFrequency() &&
+      consumed.fin_consumed &&
+      packet_creator_.next_transmission_type() == NOT_RETRANSMISSION) {
+    tail_fin_sent_in_flusher_ = true;
+  }
+  return consumed;
 }
 
 bool QuicConnection::SendControlFrame(const QuicFrame& frame) {
@@ -3586,27 +3606,49 @@ bool QuicConnection::ShouldGeneratePacket(
 
 void QuicConnection::MaybeBundleOpportunistically(
     TransmissionType transmission_type) {
-  const bool should_bundle_ack_frequency =
-      !ack_frequency_sent_ && sent_packet_manager_.CanSendAckFrequency() &&
+  if (sent_packet_manager_.CanSendAckFrequency() &&
+      packet_creator_.encryption_level() == ENCRYPTION_FORWARD_SECURE &&
       transmission_type == NOT_RETRANSMISSION &&
-      packet_creator_.NextSendingPacketNumber() >=
-          FirstSendingPacketNumber() + kMinReceivedBeforeAckDecimation;
-
-  if (should_bundle_ack_frequency) {
-    ack_frequency_sent_ = true;
-    auto frame = sent_packet_manager_.GetUpdatedAckFrequencyFrame();
-    visitor_->SendAckFrequency(frame);
+      IsDefaultPath(default_path_.self_address,
+                    packet_creator_.peer_address()) &&
+      (packet_creator_.HasPendingFrames() ||
+       CanWrite(HAS_RETRANSMITTABLE_DATA))) {
+    if (std::optional<QuicAckFrequencyFrame> frame =
+            sent_packet_manager_.MaybeGetUpdatedAckFrequencyFrame(
+                clock_->ApproximateNow());
+        frame.has_value()) {
+      visitor_->SendAckFrequency(*frame);
+      if (!connected_) {
+        return;
+      }
+    }
   }
 
   if (transmission_type == NOT_RETRANSMISSION) {
     visitor_->MaybeBundleOpportunistically();
   }
 
-  if (packet_creator_.has_ack() || !CanWrite(NO_RETRANSMITTABLE_DATA)) {
+  if (!CanWrite(NO_RETRANSMITTABLE_DATA)) {
     return;
   }
 
-  QuicFrames frames;
+  if (bundle_immediate_ack_ &&
+      packet_creator_.encryption_level() == ENCRYPTION_FORWARD_SECURE) {
+    QUIC_DVLOG(1) << ENDPOINT << "Bundle an IMMEDIATE_ACK opportunistically";
+    bundle_immediate_ack_ = false;
+    if (!packet_creator_.AddFrame(QuicFrame(QuicImmediateAckFrame()),
+                                  packet_creator_.next_transmission_type()) &&
+        ShouldGeneratePacket(NO_RETRANSMITTABLE_DATA, NOT_HANDSHAKE)) {
+      packet_creator_.AddFrame(QuicFrame(QuicImmediateAckFrame()),
+                               packet_creator_.next_transmission_type());
+    }
+  }
+
+  if (packet_creator_.has_ack()) {
+    // No need to send an ACK if one is already queued.
+    return;
+  }
+
   const bool has_pending_ack =
       uber_received_packet_manager_
           .GetAckTimeout(QuicUtils::GetPacketNumberSpace(encryption_level_))
@@ -3615,9 +3657,11 @@ void QuicConnection::MaybeBundleOpportunistically(
     // No need to send an ACK.
     return;
   }
+
   ResetAckStates();
 
   QUIC_DVLOG(1) << ENDPOINT << "Bundle an ACK opportunistically";
+  QuicFrames frames;
   QuicFrame updated_ack_frame = GetUpdatedAckFrame();
   QUIC_BUG_IF(quic_bug_12714_23, updated_ack_frame.ack_frame->packets.Empty())
       << ENDPOINT << "Attempted to opportunistically bundle an empty "
@@ -3628,6 +3672,27 @@ void QuicConnection::MaybeBundleOpportunistically(
   const bool flushed = packet_creator_.FlushAckFrame(frames);
   QUIC_BUG_IF(failed_to_flush_ack, !flushed)
       << ENDPOINT << "Failed to flush ACK frame";
+}
+
+void QuicConnection::MaybeBundleImmediateAckWithTailFin() {
+  if (!connected_ || in_probe_time_out_ ||
+      !sent_packet_manager_.PeerSupportsAckFrequency() ||
+      packet_creator_.encryption_level() != ENCRYPTION_FORWARD_SECURE ||
+      visitor_->WillingAndAbleToWrite()) {
+    return;
+  }
+  if (!packet_creator_.HasPendingFrames() &&
+      !ShouldGeneratePacket(NO_RETRANSMITTABLE_DATA, NOT_HANDSHAKE)) {
+    return;
+  }
+  QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 8, 8);
+  QUIC_DVLOG(1) << ENDPOINT << "Bundle an IMMEDIATE_ACK with the tail FIN";
+  if (!packet_creator_.AddFrame(QuicFrame(QuicImmediateAckFrame()),
+                                NOT_RETRANSMISSION) &&
+      ShouldGeneratePacket(NO_RETRANSMITTABLE_DATA, NOT_HANDSHAKE)) {
+    packet_creator_.AddFrame(QuicFrame(QuicImmediateAckFrame()),
+                             NOT_RETRANSMISSION);
+  }
 }
 
 bool QuicConnection::CanWrite(HasRetransmittableData retransmittable) {
@@ -4444,20 +4509,6 @@ void QuicConnection::OnHandshakeComplete() {
       self_issued_cid_manager_ != nullptr) {
     self_issued_cid_manager_->MaybeSendNewConnectionIds();
   }
-  if (send_ack_frequency_on_handshake_completion_ &&
-      sent_packet_manager_.CanSendAckFrequency()) {
-    auto ack_frequency_frame =
-        sent_packet_manager_.GetUpdatedAckFrequencyFrame();
-    // This AckFrequencyFrame is meant to only update the max_ack_delay. All
-    // other values are set to the default.
-    ack_frequency_frame.ack_eliciting_threshold =
-        kDefaultRetransmittablePacketsBeforeAck - 1;
-    ack_frequency_frame.reordering_threshold = 1;
-    visitor_->SendAckFrequency(ack_frequency_frame);
-    if (!connected_) {
-      return;
-    }
-  }
   // This may have changed the retransmission timer, so re-arm it.
   SetRetransmissionAlarm();
   if (default_enable_5rto_blackhole_detection_) {
@@ -4666,16 +4717,24 @@ void QuicConnection::OnRetransmissionAlarm() {
     sent_packet_manager_.ResetConsecutivePtoCount();
   }
   if (retransmission_mode == QuicSentPacketManager::PTO_MODE) {
-    // Skip a packet number when PTO fires to elicit an immediate ACK.
-    const QuicPacketCount num_packet_numbers_to_skip = 1;
-    packet_creator_.SkipNPacketNumbers(
-        num_packet_numbers_to_skip,
-        sent_packet_manager_.GetLeastPacketAwaitedByPeer(encryption_level_),
-        sent_packet_manager_.EstimateMaxPacketsInFlight(max_packet_length()));
-    previous_created_packet_number += num_packet_numbers_to_skip;
-    if (debug_visitor_ != nullptr) {
-      debug_visitor_->OnNPacketNumbersSkipped(num_packet_numbers_to_skip,
-                                              clock_->Now());
+    if (sent_packet_manager_.CanSendAckFrequency()) {
+      QUIC_RELOADABLE_FLAG_COUNT_N(quic_can_send_ack_frequency2, 7, 8);
+      bundle_immediate_ack_ = true;
+    }
+    if (!bundle_immediate_ack_ || enable_black_hole_avoidance_via_flow_label_) {
+      // Skip a packet number when PTO fires to elicit an immediate ACK, or so
+      // flow-label blackhole avoidance on the peer detects a packet number gap
+      // and rotates its return-path flow label (see ProcessUdpPacket).
+      const QuicPacketCount num_packet_numbers_to_skip = 1;
+      packet_creator_.SkipNPacketNumbers(
+          num_packet_numbers_to_skip,
+          sent_packet_manager_.GetLeastPacketAwaitedByPeer(encryption_level_),
+          sent_packet_manager_.EstimateMaxPacketsInFlight(max_packet_length()));
+      previous_created_packet_number += num_packet_numbers_to_skip;
+      if (debug_visitor_ != nullptr) {
+        debug_visitor_->OnNPacketNumbersSkipped(num_packet_numbers_to_skip,
+                                                clock_->Now());
+      }
     }
     if (enable_black_hole_avoidance_via_flow_label_) {
       GenerateNewOutgoingFlowLabel();
@@ -5405,6 +5464,11 @@ QuicConnection::ScopedPacketFlusher::~ScopedPacketFlusher() {
           connection_->SendAllPendingAcks();
         }
       }
+    }
+
+    if (connection_->tail_fin_sent_in_flusher_) {
+      connection_->tail_fin_sent_in_flusher_ = false;
+      connection_->MaybeBundleImmediateAckWithTailFin();
     }
 
     // INITIAL or HANDSHAKE retransmission could cause peer to derive new
@@ -6436,6 +6500,12 @@ void QuicConnection::SendAllPendingAcks() {
     ScopedEncryptionLevelContext context(
         this, QuicUtils::GetEncryptionLevelToSendAckofSpace(space));
     QuicFrames frames;
+    if (bundle_immediate_ack_ &&
+        packet_creator_.encryption_level() == ENCRYPTION_FORWARD_SECURE) {
+      QUIC_DVLOG(1) << ENDPOINT << "Bundle an IMMEDIATE_ACK with pending ACK";
+      bundle_immediate_ack_ = false;
+      frames.push_back(QuicFrame(QuicImmediateAckFrame()));
+    }
     frames.push_back(
         uber_received_packet_manager_.GetUpdatedAckFrame(space, now));
     const bool flushed = packet_creator_.FlushAckFrame(frames);
@@ -8126,6 +8196,7 @@ QuicConnection::ScopedRetransmissionTimeoutIndicator::
     ~ScopedRetransmissionTimeoutIndicator() {
   QUICHE_DCHECK(connection_->in_probe_time_out_);
   connection_->in_probe_time_out_ = false;
+  connection_->bundle_immediate_ack_ = false;
 }
 
 void QuicConnection::RestoreToLastValidatedPath(

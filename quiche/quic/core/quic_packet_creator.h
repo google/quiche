@@ -404,7 +404,8 @@ class QUICHE_EXPORT QuicPacketCreator {
   // keeps track of how many bytes have already been consumed.
   QuicConsumedData ConsumeDataFastPath(QuicStreamId id, size_t write_length,
                                        QuicStreamOffset offset, bool fin,
-                                       size_t total_bytes_consumed);
+                                       size_t total_bytes_consumed,
+                                       bool send_partial_packets = true);
 
   // Consumes data for CRYPTO frames sent at |level| starting at |offset| for a
   // total of |write_length| bytes, and returns the number of bytes consumed.
@@ -438,6 +439,15 @@ class QUICHE_EXPORT QuicPacketCreator {
 
   // Set transmission type of next constructed packets.
   void SetTransmissionType(TransmissionType type);
+
+  // Returns the transmission type of next constructed packets.
+  TransmissionType next_transmission_type() const {
+    return next_transmission_type_;
+  }
+
+  void set_dont_flush_fin_packet_in_fast_path(bool value) {
+    dont_flush_fin_packet_in_fast_path_ = value;
+  }
 
   // Tries to add a datagram frame containing |datagram| and returns the status.
   DatagramStatus AddDatagramFrame(QuicDatagramId datagram_id,
@@ -771,6 +781,10 @@ class QUICHE_EXPORT QuicPacketCreator {
 
   // If true, the current packet should append 0xc813 to end of the datagram.
   bool append_scone_indicator_ = false;
+
+  // If true, ConsumeDataFastPath will leave the final packet of a FIN write
+  // open in the slow path so frames such as IMMEDIATE_ACK can be bundled.
+  bool dont_flush_fin_packet_in_fast_path_ = false;
 
   bool bundle_crypto_with_other_frames_ = false;
 

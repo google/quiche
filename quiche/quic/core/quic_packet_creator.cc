@@ -1496,10 +1496,23 @@ QuicConsumedData QuicPacketCreator::ConsumeData(QuicStreamId id,
   }
   // We determine if we can enter the fast path before executing
   // the slow path loop.
-  bool run_fast_path =
-      !has_handshake && state != FIN_AND_PADDING && !HasPendingFrames() &&
-      write_length - total_bytes_consumed > kMaxOutgoingPacketSize &&
-      latched_hard_max_packet_length_ == 0;
+  auto maybe_run_fast_path = [&]() {
+    bool can_run_fast_path =
+        !has_handshake && state != FIN_AND_PADDING && !HasPendingFrames() &&
+        write_length - total_bytes_consumed > kMaxOutgoingPacketSize &&
+        latched_hard_max_packet_length_ == 0;
+    if (can_run_fast_path && fin && dont_flush_fin_packet_in_fast_path_) {
+      // Consume all stream data that can fill a whole packet, leaving the final
+      // FIN packet open in the slow path so frames can be bundled.
+      total_bytes_consumed = ConsumeDataFastPath(id, write_length, offset, fin,
+                                                 total_bytes_consumed,
+                                                 /*send_partial_packets=*/false)
+                                 .bytes_consumed;
+      return false;
+    }
+    return can_run_fast_path;
+  };
+  bool run_fast_path = maybe_run_fast_path();
 
   while (!run_fast_path &&
          (has_handshake || delegate_->ShouldGeneratePacket(
@@ -1538,10 +1551,7 @@ QuicConsumedData QuicPacketCreator::ConsumeData(QuicStreamId id,
     }
     FlushCurrentPacket();
 
-    run_fast_path =
-        !has_handshake && state != FIN_AND_PADDING && !HasPendingFrames() &&
-        write_length - total_bytes_consumed > kMaxOutgoingPacketSize &&
-        latched_hard_max_packet_length_ == 0;
+    run_fast_path = maybe_run_fast_path();
   }
 
   if (run_fast_path) {
@@ -1559,7 +1569,7 @@ QuicConsumedData QuicPacketCreator::ConsumeData(QuicStreamId id,
 
 QuicConsumedData QuicPacketCreator::ConsumeDataFastPath(
     QuicStreamId id, size_t write_length, QuicStreamOffset offset, bool fin,
-    size_t total_bytes_consumed) {
+    size_t total_bytes_consumed, bool send_partial_packets) {
   QUICHE_DCHECK(!QuicUtils::IsCryptoStreamId(transport_version(), id))
       << ENDPOINT;
   if (AttemptingToSendUnencryptedStreamData()) {
@@ -1568,6 +1578,8 @@ QuicConsumedData QuicPacketCreator::ConsumeDataFastPath(
   }
 
   while (total_bytes_consumed < write_length &&
+         (send_partial_packets ||
+          write_length - total_bytes_consumed > kMaxOutgoingPacketSize) &&
          delegate_->ShouldGeneratePacket(HAS_RETRANSMITTABLE_DATA,
                                          NOT_HANDSHAKE)) {
     // Serialize and encrypt the packet.
@@ -1856,7 +1868,8 @@ bool QuicPacketCreator::FlushAckFrame(const QuicFrames& frames) {
       << ENDPOINT << "Trying to flush " << quiche::PrintElements(frames)
       << " when there is ACK queued";
   for (const auto& frame : frames) {
-    QUICHE_DCHECK(frame.type == ACK_FRAME || frame.type == STOP_WAITING_FRAME)
+    QUICHE_DCHECK(frame.type == ACK_FRAME || frame.type == STOP_WAITING_FRAME ||
+                  frame.type == IMMEDIATE_ACK_FRAME)
         << ENDPOINT;
     if (HasPendingFrames()) {
       if (AddFrame(frame, next_transmission_type_)) {

@@ -150,8 +150,8 @@ QUICHE_EXPORT int64_t GetDefaultDelayedAckTimeMs();
 // should be equal to the default value of --quic_default_delayed_ack_time_ms.
 inline constexpr int64_t kDefaultPeerDelayedAckTimeMs = 25;
 
-// Default minimum delayed ack time, in ms (used only for sender control of ack
-// frequency).
+// Default minimum delayed ack time, in ms, advertised in the min_ack_delay
+// transport parameter.
 inline constexpr uint32_t kDefaultMinAckDelayTimeMs = 5;
 
 // Exclusive upper bound on the requested max_ack_delay in an ACK_FREQUENCY
@@ -303,8 +303,8 @@ inline constexpr int kDefaultIetfLossDelayShift = 3;
 
 // Maximum number of retransmittable packets received before sending an ack.
 inline constexpr QuicPacketCount kDefaultRetransmittablePacketsBeforeAck = 2;
-// Wait for up to 10 retransmittable packets before sending an ack.
-inline constexpr QuicPacketCount kMaxRetransmittablePacketsBeforeAck = 10;
+// Wait for up to 20 retransmittable packets before sending an ack.
+inline constexpr QuicPacketCount kMaxRetransmittablePacketsBeforeAck = 20;
 // Minimum number of packets received before ack decimation is enabled.
 // This intends to avoid the beginning of slow start, when CWNDs may be
 // rapidly increasing.
