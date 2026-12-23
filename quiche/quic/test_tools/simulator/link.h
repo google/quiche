@@ -37,6 +37,11 @@ class OneWayLink : public Actor, public ConstrainedPortInterface {
     bandwidth_ = new_bandwidth;
   }
 
+  QuicTime::Delta propagation_delay() const { return propagation_delay_; }
+  void set_propagation_delay(QuicTime::Delta new_delay) {
+    propagation_delay_ = new_delay;
+  }
+
  protected:
   // Get the value of a random delay imposed on each packet.  By default, this
   // is a short random delay in order to avoid artifical synchronization
@@ -62,7 +67,7 @@ class OneWayLink : public Actor, public ConstrainedPortInterface {
   quiche::QuicheCircularDeque<QueuedPacket> packets_in_transit_;
 
   QuicBandwidth bandwidth_;
-  const QuicTime::Delta propagation_delay_;
+  QuicTime::Delta propagation_delay_;
 
   QuicTime next_write_at_;
 };
@@ -84,6 +89,14 @@ class SymmetricLink {
   void set_bandwidth(QuicBandwidth new_bandwidth) {
     a_to_b_link_.set_bandwidth(new_bandwidth);
     b_to_a_link_.set_bandwidth(new_bandwidth);
+  }
+
+  QuicTime::Delta propagation_delay() const {
+    return a_to_b_link_.propagation_delay();
+  }
+  void set_propagation_delay(QuicTime::Delta new_delay) {
+    a_to_b_link_.set_propagation_delay(new_delay);
+    b_to_a_link_.set_propagation_delay(new_delay);
   }
 
  private:

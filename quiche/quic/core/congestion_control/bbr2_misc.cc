@@ -165,6 +165,9 @@ void Bbr2NetworkModel::OnCongestionEventStart(
   if (!sample.sample_rtt.IsInfinite()) {
     congestion_event->sample_min_rtt = sample.sample_rtt;
     min_rtt_filter_.Update(congestion_event->sample_min_rtt, event_time);
+    if (sample.sample_rtt > QuicTime::Delta::Zero()) {
+      min_rtt_in_round_ = std::min(min_rtt_in_round_, sample.sample_rtt);
+    }
   }
 
   congestion_event->bytes_acked = total_bytes_acked() - prior_bytes_acked;
@@ -191,6 +194,7 @@ void Bbr2NetworkModel::OnCongestionEventStart(
     QuicByteCount bytes_delivered =
         total_bytes_acked() -
         congestion_event->last_packet_send_state.total_bytes_acked;
+    congestion_event->bytes_delivered = bytes_delivered;
     max_bytes_delivered_in_round_ =
         std::max(max_bytes_delivered_in_round_, bytes_delivered);
   }
@@ -208,6 +212,8 @@ void Bbr2NetworkModel::OnCongestionEventStart(
   if (sample.sample_max_inflight > inflight_latest_) {
     inflight_latest_ = sample.sample_max_inflight;
   }
+
+  congestion_event->round_max_bandwidth = bandwidth_latest_;
 
   // Adapt lower bounds(bandwidth_lo and inflight_lo).
   AdaptLowerBounds(*congestion_event);
@@ -427,6 +433,7 @@ void Bbr2NetworkModel::OnNewRound() {
   loss_events_in_round_ = 0;
   max_bytes_delivered_in_round_ = 0;
   min_bytes_in_flight_in_round_ = std::numeric_limits<uint64_t>::max();
+  min_rtt_in_round_ = QuicTime::Delta::Infinite();
   inflight_hi_limited_in_round_ = false;
 }
 

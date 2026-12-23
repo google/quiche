@@ -202,6 +202,12 @@ DEFINE_STATIC_QUIC_TAG(BB2S);  // Exit STARTUP on
                                // rounds in a row.
 DEFINE_STATIC_QUIC_TAG(B3NP);  // For BBRv3, disable precautionary
                                // bandwidth probing.
+DEFINE_STATIC_QUIC_TAG(B3P7);  // For BBRv3, use 0.75x BDP as the PROBE_RTT
+                               // inflight target.
+DEFINE_STATIC_QUIC_TAG(B3PA);  // For BBRv3, adapt PROBE_RTT cwnd using
+                               // delivered * long_term_min_rtt / rtt.
+DEFINE_STATIC_QUIC_TAG(B3RI);  // For BBRv3, trigger PROBE_RTT early on a
+                               // persistent upward shift in propagation RTT.
 DEFINE_STATIC_QUIC_TAG(BTSC);  // Clamp BBR bandwidth samples using QUIC
                                // receive timestamps.
 DEFINE_STATIC_QUIC_TAG(RTSQ);  // Negotiate QUIC receive timestamps using

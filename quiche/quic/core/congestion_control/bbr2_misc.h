@@ -227,6 +227,15 @@ struct QUICHE_EXPORT Bbr2Params {
   // Can be disabled by connection option 'B3NP' in BBRv3.
   bool enable_precautionary_probing = true;
 
+  // In BBRv3, adapt the periodic PROBE_RTT inflight target using
+  // delivered * long_term_min_rtt / rtt clamped to [frac * BDP, 1.0 * BDP]
+  // ('B3PA').
+  bool adaptive_probe_rtt_cwnd = false;
+
+  // In BBRv3, trigger PROBE_RTT early on a persistent upward RTT shift
+  // ('B3RI').
+  bool detect_early_min_rtt_increase = false;
+
   // For experimentation to improve fast convergence upon loss.
   enum QuicBandwidthLoMode : uint8_t {
     DEFAULT = 0,
@@ -340,6 +349,9 @@ struct QUICHE_EXPORT Bbr2CongestionEvent {
   // Total bytes acked from acks in this event.
   QuicByteCount bytes_acked = 0;
 
+  // Bytes delivered since the largest acked packet was sent.
+  QuicByteCount bytes_delivered = 0;
+
   // Total bytes lost from losses in this event.
   QuicByteCount bytes_lost = 0;
 
@@ -357,6 +369,10 @@ struct QUICHE_EXPORT Bbr2CongestionEvent {
   // This sample may be app-limited, and will be Zero() if there are no newly
   // acknowledged inflight packets.
   QuicBandwidth sample_max_bandwidth = QuicBandwidth::Zero();
+
+  // Maximum bandwidth observed across the round prior to any end-of-round
+  // reset of bandwidth_latest_.
+  QuicBandwidth round_max_bandwidth = QuicBandwidth::Zero();
 
   // The send state of the largest packet in acked_packets, unless it is empty.
   // If acked_packets is empty, it's the send state of the largest packet in
@@ -427,6 +443,15 @@ class QUICHE_EXPORT Bbr2NetworkModel {
     return bandwidth_sampler_.max_ack_height();
   }
 
+  QuicTime::Delta AckAggregationDelay() const {
+    const QuicBandwidth max_bw = MaxBandwidth();
+    const QuicByteCount max_ack_height = MaxAckHeight();
+    if (max_bw.IsZero() || max_ack_height == 0) {
+      return QuicTime::Delta::Zero();
+    }
+    return max_bw.TransferTime(max_ack_height);
+  }
+
   // 2 packets.  Used to indicate the typical number of bytes ACKed at once.
   QuicByteCount QueueingThresholdExtraBytes() const {
     return 2 * kDefaultTCPMSS;
@@ -474,6 +499,14 @@ class QUICHE_EXPORT Bbr2NetworkModel {
 
   void SetReduceExtraAckedOnBandwidthIncrease(bool value) {
     bandwidth_sampler_.SetReduceExtraAckedOnBandwidthIncrease(value);
+  }
+
+  bool IsMinRttExpired(QuicTime event_time) const {
+    return event_time >= (MinRttTimestamp() + Params().probe_rtt_period);
+  }
+
+  void ForceUpdateMinRtt(QuicTime::Delta sample_rtt, QuicTime now) {
+    min_rtt_filter_.ForceUpdate(sample_rtt, now);
   }
 
   bool MaybeExpireMinRtt(const Bbr2CongestionEvent& congestion_event);
@@ -535,6 +568,8 @@ class QUICHE_EXPORT Bbr2NetworkModel {
   QuicByteCount min_bytes_in_flight_in_round() const {
     return min_bytes_in_flight_in_round_;
   }
+
+  QuicTime::Delta min_rtt_in_round() const { return min_rtt_in_round_; }
 
   bool inflight_hi_limited_in_round() const {
     return inflight_hi_limited_in_round_;
@@ -618,6 +653,8 @@ class QUICHE_EXPORT Bbr2NetworkModel {
   // The minimum bytes in flight during this round.
   QuicByteCount min_bytes_in_flight_in_round_ =
       std::numeric_limits<uint64_t>::max();
+  // The minimum valid RTT sample observed during this round.
+  QuicTime::Delta min_rtt_in_round_ = QuicTime::Delta::Infinite();
 
   // True if sending was limited by inflight_hi anytime in the current round.
   bool inflight_hi_limited_in_round_ = false;

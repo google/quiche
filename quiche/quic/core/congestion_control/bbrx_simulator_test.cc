@@ -350,10 +350,17 @@ class BbrDefaultTopologyTest : public BbrSimulatorTest {
     SetConnectionOption(std::move(option), sender_);
   }
 
+  void SetConnectionOptions(const QuicTagVector& options) {
+    SetConnectionOptions(options, sender_);
+  }
+
   void SetConnectionOption(QuicTag option, SendAlgorithmInterface* sender) {
+    SetConnectionOptions({option}, sender);
+  }
+
+  void SetConnectionOptions(const QuicTagVector& options,
+                            SendAlgorithmInterface* sender) {
     QuicConfig config;
-    QuicTagVector options;
-    options.push_back(option);
     QuicConfigPeer::SetReceivedConnectionOptions(&config, options);
     sender->SetFromConfig(config, Perspective::IS_SERVER);
   }
@@ -428,7 +435,10 @@ INSTANTIATE_TEST_SUITE_P(BbrSimulatorTests, Bbr2DefaultTopologyTest,
                          testing::Values(kBBRv2), BbrVersionToString);
 
 // Tests of features that only apply to BBRv3.
-class Bbr3DefaultTopologyTest : public BbrDefaultTopologyTest {};
+class Bbr3DefaultTopologyTest : public BbrDefaultTopologyTest {
+ protected:
+  Bbr3Sender* bbr3_sender() const { return std::get<Bbr3Sender*>(bbr_sender_); }
+};
 
 INSTANTIATE_TEST_SUITE_P(BbrSimulatorTests, Bbr3DefaultTopologyTest,
                          testing::Values(kBBRv3), BbrVersionToString);
@@ -3257,6 +3267,1190 @@ TEST_P(BbrDefaultTopologyTest, OneBwSamplePerAckFlagDisabledWithBS1S) {
       IsBbr3() ? QuicBandwidth::FromBytesPerSecond(1280 * 100)
                : QuicBandwidth::FromBytesPerSecond(1280 * 120);
   EXPECT_EQ(sender_->BandwidthEstimate(), expected);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, ProbeRttB3P7Uses75PercentBdpTarget) {
+  SetConnectionOption(kB3P7);
+  EXPECT_FLOAT_EQ(sender_params().probe_rtt_inflight_target_bdp_fraction,
+                  0.75f);
+
+  DefaultTopologyParams params;
+  CreateNetwork(params);
+
+  // Transfer continuously for 25s to traverse multiple 10s PROBE_RTT windows.
+  sender_endpoint_.AddBytesToTransfer(12 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(25));
+
+  EXPECT_APPROX_EQ(params.BottleneckBandwidth(),
+                   sender_debug_state().bandwidth_hi, 0.05f);
+  EXPECT_APPROX_EQ(params.RTT(), sender_debug_state().min_rtt, 0.15f);
+  EXPECT_APPROX_EQ(
+      sender_network_model().BDP(sender_debug_state().bandwidth_hi, 0.75f),
+      sender_debug_state().probe_rtt.inflight_target, 0.05f);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, EarlyMinRttIncreaseB3RIRecoversFromRttStepUp) {
+  SetConnectionOption(kB3RI);
+  EXPECT_TRUE(sender_params().detect_early_min_rtt_increase);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  // Saturate for 3s to establish ~20ms min_rtt and ~10 Mbps max_bw.
+  sender_endpoint_.AddBytesToTransfer(30 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+
+  // Jump propagation RTT from ~20ms to ~80ms at t = 3s (well before 10s
+  // PROBE_RTT expiry).
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(2));
+
+  // Measure goodput over t = 5..8s (still before 10s PROBE_RTT expiry).
+  const QuicByteCount bytes_before = receiver_endpoint_.bytes_received();
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  const QuicByteCount bytes_after = receiver_endpoint_.bytes_received();
+  const QuicBandwidth post_goodput = QuicBandwidth::FromBytesAndTimeDelta(
+      bytes_after - bytes_before, QuicTime::Delta::FromSeconds(3));
+
+  EXPECT_GE(bbr3_sender()->early_min_rtt_increases(), 1u);
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+  EXPECT_LE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(90));
+  EXPECT_GT(post_goodput, QuicBandwidth::FromKBitsPerSecond(7500));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RINoFalseTriggerOnBandwidthStepDown) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {16000, 9000};  // ~20ms RTT, 16 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(30 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // Step bottleneck bandwidth down 4x (16 Mbps -> 4 Mbps).
+  TestLink()->set_bandwidth(QuicBandwidth::FromKBitsPerSecond(4000));
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(4));
+
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+  EXPECT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+}
+
+TEST_P(Bbr3DefaultTopologyTest, EarlyMinRttIncreaseB3RICombinedWithB3P7) {
+  SetConnectionOptions({kB3P7, kB3RI});
+  EXPECT_FLOAT_EQ(sender_params().probe_rtt_inflight_target_bdp_fraction,
+                  0.75f);
+  EXPECT_TRUE(sender_params().detect_early_min_rtt_increase);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};
+  params.switch_queue_capacity_in_bdp = 8.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(100 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(25));
+
+  EXPECT_GE(bbr3_sender()->early_min_rtt_increases(), 1u);
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+  EXPECT_LE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(95));
+}
+
+TEST_F(QuicTest, EarlyMinRttIncreaseB3RIResistsCompetingFlowQueue) {
+  SetQuicFlag(quic_max_tracked_packet_count, 1000000);
+  SimpleRandom rng;
+  rng.set_seed(42);
+  simulator::Simulator sim(&rng);
+  const QuicBandwidth btl_bw = QuicBandwidth::FromKBitsPerSecond(10000);
+  const QuicTime::Delta prop_delay = QuicTime::Delta::FromMilliseconds(19);
+  const QuicTime::Delta local_delay = QuicTime::Delta::FromMilliseconds(1);
+  const QuicByteCount queue_bytes =
+      btl_bw * QuicTime::Delta::FromMilliseconds(40) * 2;
+  simulator::Switch sw(&sim, "Switch", 3, queue_bytes);
+  simulator::QuicEndpoint s0(&sim, "S0", "R0", Perspective::IS_CLIENT,
+                             TestConnectionId(100));
+  simulator::QuicEndpoint s1(&sim, "S1", "R1", Perspective::IS_CLIENT,
+                             TestConnectionId(101));
+  simulator::QuicEndpoint r0(&sim, "R0", "S0", Perspective::IS_SERVER,
+                             TestConnectionId(100));
+  simulator::QuicEndpoint r1(&sim, "R1", "S1", Perspective::IS_SERVER,
+                             TestConnectionId(101));
+  simulator::QuicEndpointMultiplexer mux("Mux", {&r0, &r1});
+  simulator::SymmetricLink l0(
+      &s0, sw.port(1), QuicBandwidth::FromKBitsPerSecond(50000), local_delay);
+  simulator::SymmetricLink l1(
+      &s1, sw.port(2), QuicBandwidth::FromKBitsPerSecond(50000), local_delay);
+  simulator::SymmetricLink btl(&mux, sw.port(3), btl_bw, prop_delay);
+
+  Bbr3Sender* b0 =
+      std::get<Bbr3Sender*>(NewBbrSender(kBBRv3, &s0, &rng, nullptr));
+  Bbr3Sender* b1 =
+      std::get<Bbr3Sender*>(NewBbrSender(kBBRv3, &s1, &rng, nullptr));
+  QuicConnectionPeer::SetSendAlgorithm(s0.connection(), b0);
+  QuicConnectionPeer::SetSendAlgorithm(s1.connection(), b1);
+  s0.connection()->SetMaxPacketLength(1350);
+  s1.connection()->SetMaxPacketLength(1350);
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kB3RI});
+  b0->SetFromConfig(config, Perspective::IS_SERVER);
+  b1->SetFromConfig(config, Perspective::IS_SERVER);
+
+  s0.AddBytesToTransfer(100 * 1024 * 1024);
+  sim.RunFor(QuicTime::Delta::FromSeconds(3));
+  s1.AddBytesToTransfer(100 * 1024 * 1024);
+  sim.RunFor(QuicTime::Delta::FromSeconds(15));
+
+  EXPECT_EQ(b0->early_min_rtt_increases(), 0u);
+  EXPECT_EQ(b1->early_min_rtt_increases(), 0u);
+  EXPECT_LT(b0->ExportDebugState().min_rtt,
+            QuicTime::Delta::FromMilliseconds(50));
+  EXPECT_LT(b1->ExportDebugState().min_rtt,
+            QuicTime::Delta::FromMilliseconds(50));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyProbeRttB3RIKeepsPriorMinRttWhileDraining) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  // Run to steady state (~3s, well before 10s min_rtt expiry), then raise
+  // propagation RTT to ~80ms to trigger early PROBE_RTT.
+  sender_endpoint_.AddBytesToTransfer(30 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  const QuicTime::Delta prior_min_rtt = sender_debug_state().min_rtt;
+  ASSERT_LT(prior_min_rtt, QuicTime::Delta::FromMilliseconds(30));
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+
+  const bool entered_probe_rtt = simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_RTT; },
+      QuicTime::Delta::FromSeconds(3));
+  ASSERT_TRUE(entered_probe_rtt);
+
+  // While draining in early PROBE_RTT, min_rtt must stay anchored to
+  // prior_min_rtt rather than immediately adopting the elevated RTT.
+  EXPECT_EQ(sender_debug_state().min_rtt, prior_min_rtt);
+
+  // Run until early PROBE_RTT exits and commits the drained ~80ms min_rtt.
+  const bool exited_probe_rtt = simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2));
+  ASSERT_TRUE(exited_probe_rtt);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 1u);
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RIRejectsDrainingQueueOnExit) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(20 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(1));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  // Wait for a fresh PROBE_DOWN -> PROBE_CRUISE transition so PROBE_CRUISE has
+  // ample rounds before the next bandwidth probe.
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() {
+        return sender_debug_state().probe_bw.phase == ProbePhase::PROBE_DOWN;
+      },
+      QuicTime::Delta::FromSeconds(3)));
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() {
+        return sender_debug_state().probe_bw.phase == ProbePhase::PROBE_CRUISE;
+      },
+      QuicTime::Delta::FromSeconds(1)));
+  const QuicTime::Delta prior_min_rtt = sender_debug_state().min_rtt;
+  ASSERT_LT(prior_min_rtt, QuicTime::Delta::FromMilliseconds(30));
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromMilliseconds(5);
+  QuicPacketNumber next_pn = sender_unacked_map()->largest_sent_packet() + 1;
+  const QuicByteCount high_inflight = 100 * kDefaultMaxPacketSize;
+
+  // Flush the in-progress round, then feed 3 lossless elevated rounds (80ms)
+  // at >= BDP inflight in PROBE_CRUISE to trigger early PROBE_RTT.
+  for (int i = 0; i < 6 && sender_debug_state().mode != Bbr2Mode::PROBE_RTT;
+       ++i) {
+    const QuicTime sent_t = now;
+    sender_->OnPacketSent(sent_t, high_inflight, next_pn, kDefaultMaxPacketSize,
+                          HAS_RETRANSMITTABLE_DATA);
+    now = sent_t + QuicTime::Delta::FromMilliseconds(80);
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true, high_inflight, now,
+        {AckedPacket(next_pn, kDefaultMaxPacketSize, std::nullopt)}, {}, 0, 0);
+    ++next_pn;
+  }
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  EXPECT_EQ(sender_debug_state().min_rtt, prior_min_rtt);
+
+  // Drain to target and observe RTT dropping back to 25ms (draining queue, not
+  // a flat propagation floor): exiting PROBE_RTT must reject the 80ms increase.
+  sender_->OnPacketSent(now, kDefaultMaxPacketSize, next_pn,
+                        kDefaultMaxPacketSize, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(25);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/true, kDefaultMaxPacketSize, now,
+      {AckedPacket(next_pn, kDefaultMaxPacketSize, std::nullopt)}, {}, 0, 0);
+  ++next_pn;
+  ASSERT_GT(sender_debug_state().probe_rtt.exit_time, QuicTime::Zero());
+
+  const QuicTime exit_t = sender_debug_state().probe_rtt.exit_time +
+                          QuicTime::Delta::FromMilliseconds(10);
+  sender_->OnPacketSent(exit_t - QuicTime::Delta::FromMilliseconds(25),
+                        kDefaultMaxPacketSize, next_pn, kDefaultMaxPacketSize,
+                        HAS_RETRANSMITTABLE_DATA);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/true, kDefaultMaxPacketSize, exit_t,
+      {AckedPacket(next_pn, kDefaultMaxPacketSize, std::nullopt)}, {}, 0, 0);
+
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+  EXPECT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RIIgnoresLowInflightAppLimitedRounds) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(20 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+
+  // Complete the current round, then feed 6 low-inflight (< BDP) app-limited
+  // rounds at 80ms; B3RI must ignore them so a low-rate app-limited flow
+  // sharing a queued bottleneck does not falsely trigger early PROBE_RTT.
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromMilliseconds(5);
+  QuicPacketNumber next_pn = sender_unacked_map()->largest_sent_packet() + 1;
+  sender_->OnPacketSent(now, kDefaultMaxPacketSize, next_pn,
+                        kDefaultMaxPacketSize, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(20);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/true, kDefaultMaxPacketSize, now,
+      {AckedPacket(next_pn, kDefaultMaxPacketSize, std::nullopt)}, {}, 0, 0);
+  ++next_pn;
+
+  for (int round = 0; round < 6; ++round) {
+    sender_->OnApplicationLimited(kDefaultMaxPacketSize);
+    const QuicTime sent_t = now;
+    sender_->OnPacketSent(sent_t, kDefaultMaxPacketSize, next_pn,
+                          kDefaultMaxPacketSize, HAS_RETRANSMITTABLE_DATA);
+    now = sent_t + QuicTime::Delta::FromMilliseconds(80);
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true, kDefaultMaxPacketSize, now,
+        {AckedPacket(next_pn, kDefaultMaxPacketSize, std::nullopt)}, {}, 0, 0);
+    ++next_pn;
+  }
+
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+  EXPECT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+}
+
+TEST_F(QuicTest, EarlyMinRttIncreaseB3RITwoFlowsDeepBufferNoInflation) {
+  SetQuicFlag(quic_max_tracked_packet_count, 1000000);
+  SimpleRandom rng;
+  rng.set_seed(42);
+  simulator::Simulator sim(&rng);
+  const QuicBandwidth btl_bw = QuicBandwidth::FromKBitsPerSecond(10000);
+  const QuicTime::Delta prop_delay = QuicTime::Delta::FromMilliseconds(19);
+  const QuicTime::Delta local_delay = QuicTime::Delta::FromMilliseconds(1);
+  // 5x BDP deep buffer where two BBRv3 flows can build lossless queues.
+  const QuicByteCount queue_bytes =
+      btl_bw * QuicTime::Delta::FromMilliseconds(40) * 5;
+  simulator::Switch sw(&sim, "Switch", 3, queue_bytes);
+  simulator::QuicEndpoint s0(&sim, "S0", "R0", Perspective::IS_CLIENT,
+                             TestConnectionId(200));
+  simulator::QuicEndpoint s1(&sim, "S1", "R1", Perspective::IS_CLIENT,
+                             TestConnectionId(201));
+  simulator::QuicEndpoint r0(&sim, "R0", "S0", Perspective::IS_SERVER,
+                             TestConnectionId(200));
+  simulator::QuicEndpoint r1(&sim, "R1", "S1", Perspective::IS_SERVER,
+                             TestConnectionId(201));
+  simulator::QuicEndpointMultiplexer mux("Mux", {&r0, &r1});
+  simulator::SymmetricLink l0(
+      &s0, sw.port(1), QuicBandwidth::FromKBitsPerSecond(50000), local_delay);
+  simulator::SymmetricLink l1(
+      &s1, sw.port(2), QuicBandwidth::FromKBitsPerSecond(50000), local_delay);
+  simulator::SymmetricLink btl(&mux, sw.port(3), btl_bw, prop_delay);
+
+  Bbr3Sender* b0 =
+      std::get<Bbr3Sender*>(NewBbrSender(kBBRv3, &s0, &rng, nullptr));
+  Bbr3Sender* b1 =
+      std::get<Bbr3Sender*>(NewBbrSender(kBBRv3, &s1, &rng, nullptr));
+  QuicConnectionPeer::SetSendAlgorithm(s0.connection(), b0);
+  QuicConnectionPeer::SetSendAlgorithm(s1.connection(), b1);
+  s0.connection()->SetMaxPacketLength(1350);
+  s1.connection()->SetMaxPacketLength(1350);
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kB3RI});
+  b0->SetFromConfig(config, Perspective::IS_SERVER);
+  b1->SetFromConfig(config, Perspective::IS_SERVER);
+
+  s0.AddBytesToTransfer(100 * 1024 * 1024);
+  s1.AddBytesToTransfer(100 * 1024 * 1024);
+  sim.RunFor(QuicTime::Delta::FromSeconds(35));
+
+  EXPECT_EQ(b0->early_min_rtt_increases(), 0u);
+  EXPECT_EQ(b1->early_min_rtt_increases(), 0u);
+  EXPECT_LT(b0->ExportDebugState().min_rtt,
+            QuicTime::Delta::FromMilliseconds(55));
+  EXPECT_LT(b1->ExportDebugState().min_rtt,
+            QuicTime::Delta::FromMilliseconds(55));
+}
+
+TEST_P(Bbr3DefaultTopologyTest, EarlyMinRttIncreaseB3RIResistsAckAggregation) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+  // 25ms ACK aggregation on a 20ms RTT link inflates raw RTT above 2.25x
+  // min_rtt; B3RI's extra_acked delay margin must avoid repeated early drains.
+  EnableAggregation(25 * 1024, QuicTime::Delta::FromMilliseconds(25));
+
+  sender_endpoint_.AddBytesToTransfer(50 * 1024 * 1024);
+  const QuicByteCount bytes_before = receiver_endpoint_.bytes_received();
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(25));
+  const QuicByteCount bytes_received =
+      receiver_endpoint_.bytes_received() - bytes_before;
+  const QuicBandwidth goodput = QuicBandwidth::FromBytesAndTimeDelta(
+      bytes_received, QuicTime::Delta::FromSeconds(25));
+
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+  EXPECT_GT(goodput, QuicBandwidth::FromKBitsPerSecond(8000));
+  EXPECT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(35));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       ProbeRttB3P7UsesPreExpirationCwndDuringPeriodicDrain) {
+  SetConnectionOption(kB3P7);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(50 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+
+  // Step propagation RTT to ~80ms before the 10s periodic PROBE_RTT expiry.
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_RTT; },
+      QuicTime::Delta::FromSeconds(12)));
+
+  // Per draft-ietf-ccwg-bbr (PR #125), MaybeExpireMinRtt updates min_rtt on
+  // entry, while BBR.probe_rtt_cwnd keeps the 0.75x BDP drain target bounded
+  // to prior BDP (~19 KB) rather than inflating 4x (~75 KB).
+  const QuicTime entry_stamp = sender_network_model().MinRttTimestamp();
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+  EXPECT_LT(sender_debug_state().probe_rtt.inflight_target, 35u * 1024u);
+
+  // After draining for max(200ms, 1 round), exit refreshes min_rtt_timestamp.
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2)));
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+  EXPECT_LE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(90));
+  EXPECT_GT(sender_network_model().MinRttTimestamp(), entry_stamp);
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RIRefreshesMinRttTimestampOnCleanDrain) {
+  SetConnectionOption(kB3RI);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(50 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  const QuicTime::Delta initial_min_rtt = sender_debug_state().min_rtt;
+  const QuicTime initial_stamp = sender_network_model().MinRttTimestamp();
+  ASSERT_LT(initial_min_rtt, QuicTime::Delta::FromMilliseconds(30));
+
+  // Trigger early PROBE_RTT via an 80ms RTT spike, then drop propagation RTT to
+  // ~22ms (within 1.25x of prior ~20ms) as PROBE_RTT begins draining.
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_RTT; },
+      QuicTime::Delta::FromSeconds(3)));
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(10));
+
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2)));
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+  EXPECT_EQ(sender_debug_state().min_rtt, initial_min_rtt);
+  EXPECT_GT(sender_network_model().MinRttTimestamp(), initial_stamp);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, EarlyProbeRttAndStreakQuiescenceHandling) {
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round =
+      [this, kPkt](QuicTime& now, uint64_t& pn, int pkts, QuicTime::Delta rtt,
+                   QuicByteCount extra_in_flight, bool first_packet_from_idle) {
+        AckedPacketVector acked;
+        acked.reserve(pkts);
+        for (int i = 0; i < pkts; ++i) {
+          const QuicByteCount in_flight =
+              ((first_packet_from_idle || pn == 1) && i == 0)
+                  ? 0
+                  : extra_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+          sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                                HAS_RETRANSMITTABLE_DATA);
+          acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+          ++pn;
+          now = now + QuicTime::Delta::FromMicroseconds(500);
+        }
+        now = now + rtt;
+        const QuicByteCount prior_in_flight =
+            extra_in_flight + static_cast<QuicByteCount>(pkts) * kPkt;
+        sender_->OnCongestionEvent(/*rtt_updated=*/true, prior_in_flight, now,
+                                   acked, /*lost_packets=*/{}, /*num_ect=*/0,
+                                   /*num_ce=*/0);
+      };
+
+  auto enter_early_probe_rtt = [&](QuicTime& now, uint64_t& pn,
+                                   QuicByteCount trigger_extra_in_flight) {
+    for (int i = 0; i < 10; ++i) {
+      drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt,
+                  /*first_packet_from_idle=*/false);
+    }
+    drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt,
+                /*first_packet_from_idle=*/false);
+    if (sender_debug_state().mode != Bbr2Mode::PROBE_BW) {
+      return false;
+    }
+    // Feed 3 lossless elevated rounds at 80ms; on the 3rd round, end with
+    // `trigger_extra_in_flight` remaining in flight so exit_time arms on entry.
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), 40 * kPkt,
+                /*first_packet_from_idle=*/false);
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), 40 * kPkt,
+                /*first_packet_from_idle=*/false);
+    drive_round(now, pn, 40, QuicTime::Delta::FromMilliseconds(80),
+                trigger_extra_in_flight, /*first_packet_from_idle=*/false);
+    return sender_debug_state().mode == Bbr2Mode::PROBE_RTT;
+  };
+
+  // 1. Quiescence before a post-drain round completes must keep early
+  //    PROBE_RTT active rather than exiting without sampling.
+  SetConnectionOption(kB3RI);
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  ASSERT_TRUE(enter_early_probe_rtt(now, pn, /*trigger_extra_in_flight=*/0));
+  ASSERT_NE(sender_debug_state().probe_rtt.exit_time, QuicTime::Zero());
+  now = now + QuicTime::Delta::FromMilliseconds(300);
+  sender_->OnPacketSent(now, /*bytes_in_flight=*/0, QuicPacketNumber(pn++),
+                        kPkt, HAS_RETRANSMITTABLE_DATA);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+
+  // 2. Quiescence after a post-drain round completes exits early PROBE_RTT
+  //    via OnExitQuiescence and commits the drained 80ms min_rtt.
+  SetupSenderUnderTest(/*old_sender=*/nullptr);
+  SetConnectionOption(kB3RI);
+  now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  pn = 1;
+  ASSERT_TRUE(enter_early_probe_rtt(now, pn, /*trigger_extra_in_flight=*/kPkt));
+  ASSERT_NE(sender_debug_state().probe_rtt.exit_time, QuicTime::Zero());
+  // Complete 1 post-drain round at 80ms (< 200ms exit_time) and go quiescent.
+  drive_round(now, pn, 1, QuicTime::Delta::FromMilliseconds(80),
+              /*extra_in_flight=*/0, /*first_packet_from_idle=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  now = now + QuicTime::Delta::FromMilliseconds(300);
+  sender_->OnPacketSent(now, /*bytes_in_flight=*/0, QuicPacketNumber(pn++),
+                        kPkt, HAS_RETRANSMITTABLE_DATA);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 1u);
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(80));
+
+  // 3. Long quiescence (>= probe_rtt_duration) resets early_probe_rtt_ streak.
+  SetupSenderUnderTest(/*old_sender=*/nullptr);
+  SetConnectionOption(kB3RI);
+  now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  pn = 1;
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt,
+                /*first_packet_from_idle=*/false);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt,
+              /*first_packet_from_idle=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  // Accumulate 2 elevated rounds and enter quiescence on the second round.
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt,
+              /*first_packet_from_idle=*/false);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*extra_in_flight=*/0, /*first_packet_from_idle=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  // Pause >= 200ms: OnExitQuiescence resets elevated_rounds so 1 elevated round
+  // afterward must not trigger early PROBE_RTT.
+  now = now + QuicTime::Delta::FromMilliseconds(300);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt,
+              /*first_packet_from_idle=*/true);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  // Two more consecutive elevated rounds (3 total post-idle) trigger PROBE_RTT.
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt,
+              /*first_packet_from_idle=*/false);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt,
+              /*first_packet_from_idle=*/false);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, EarlyMinRttIncreaseB3RILossResetAndCooldown) {
+  SetConnectionOption(kB3RI);
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta rtt, bool drop_last_packet) {
+    AckedPacketVector acked;
+    LostPacketVector lost;
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0) ? 0 : (1 + static_cast<QuicByteCount>(i)) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      if (drop_last_packet && i == pkts - 1) {
+        lost.emplace_back(QuicPacketNumber(pn), kPkt);
+      } else {
+        acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      }
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true, (1 + static_cast<QuicByteCount>(pkts)) * kPkt,
+        now, acked, lost, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20),
+                /*drop_last_packet=*/false);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20),
+              /*drop_last_packet=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // 1. Packet loss resets elevated_rounds: 2 lossless elevated rounds, 1 lossy
+  //    elevated round, and 2 more lossless elevated rounds must not trigger
+  //    early PROBE_RTT until a 3rd consecutive lossless round completes.
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/false);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/true);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/false);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/false);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+              /*drop_last_packet=*/false);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+
+  // 2. Reject the early drain at 25ms (within 1.25x of 20ms prior), arming the
+  //    2.5s cooldown (0.25 * probe_rtt_period). Back-to-back elevated rounds
+  //    during cooldown must stay in PROBE_BW, and elevated rounds after the
+  //    cooldown expires must trigger early PROBE_RTT again.
+  for (int i = 0; i < 15 && sender_debug_state().mode == Bbr2Mode::PROBE_RTT;
+       ++i) {
+    drive_round(now, pn, 1, QuicTime::Delta::FromMilliseconds(25),
+                /*drop_last_packet=*/false);
+  }
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+
+  for (int i = 0; i < 5; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+                /*drop_last_packet=*/false);
+    EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  }
+
+  // Advance past the 2.5s cooldown (still well within the 10s periodic window).
+  now = now + QuicTime::Delta::FromMilliseconds(2600);
+  for (int i = 0; i < 5 && sender_debug_state().mode != Bbr2Mode::PROBE_RTT;
+       ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80),
+                /*drop_last_packet=*/false);
+  }
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, ProbeRttDefaultUsesPreExpirationCwndPerDraft) {
+  // Even without B3P7 or B3RI, default BBRv3 follows draft-ietf-ccwg-bbr
+  // PR #125: BBR.probe_rtt_cwnd snapshots 0.5x pre-expiration BDP before
+  // MaybeExpireMinRtt overwrites min_rtt, and CheckProbeRTTDone refreshes
+  // min_rtt_timestamp on exit.
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps.
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(50 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+
+  // Step propagation RTT to ~80ms before the 10s periodic PROBE_RTT expiry.
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_RTT; },
+      QuicTime::Delta::FromSeconds(12)));
+  const QuicTime entry_stamp = sender_network_model().MinRttTimestamp();
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+  // 0.5x pre-expiration BDP (~12.5 KB), NOT 0.5x of 80ms (~50 KB).
+  EXPECT_LT(sender_debug_state().probe_rtt.inflight_target, 25u * 1024u);
+
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2)));
+  EXPECT_GT(sender_network_model().MinRttTimestamp(), entry_stamp);
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RIUsesRoundMaxBandwidthNotClosingSample) {
+  SetConnectionOption(kB3RI);
+  constexpr QuicByteCount kPkt = 1280;
+  auto send_flight = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta spacing,
+                                  QuicByteCount base_in_flight) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0)
+              ? 0
+              : base_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + spacing;
+    }
+    return acked;
+  };
+  auto drive_round = [&](QuicTime& now, uint64_t& pn, int pkts,
+                         QuicTime::Delta spacing, QuicTime::Delta rtt,
+                         QuicByteCount base_in_flight) {
+    AckedPacketVector acked =
+        send_flight(now, pn, pkts, spacing, base_in_flight);
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true,
+        base_in_flight + static_cast<QuicByteCount>(pkts) * kPkt, now, acked,
+        /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  // Establish PROBE_BW with ~20ms min_rtt and ~20 Mbps max bandwidth.
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMicroseconds(500),
+                QuicTime::Delta::FromMilliseconds(20), kPkt);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMicroseconds(500),
+              QuicTime::Delta::FromMilliseconds(20), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(25));
+
+  // Feed 2 elevated rounds at 80ms (~10 Mbps). Send the 3rd elevated round's
+  // main flight before the 2nd round's ACK so end_of_round_trip advances to the
+  // end of that flight, letting us split the 3rd round into a ~10 Mbps
+  // mid-round ACK followed by a low-bandwidth (~50 kbps) round-closing ACK.
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(1),
+              QuicTime::Delta::FromMilliseconds(80), 40 * kPkt);
+  AckedPacketVector round2 =
+      send_flight(now, pn, 20, QuicTime::Delta::FromMilliseconds(1), 40 * kPkt);
+  now = now + QuicTime::Delta::FromMilliseconds(60);
+  AckedPacketVector round3_main =
+      send_flight(now, pn, 20, QuicTime::Delta::FromMilliseconds(1), 40 * kPkt);
+  // Complete round 2 (~80ms after round2 finished sending).
+  sender_->OnCongestionEvent(/*rtt_updated=*/true, 60 * kPkt, now, round2,
+                             /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // Mid-round ACK of round3_main (~2.5 Mbps delivery rate, end_of_round_trip is
+  // false because largest acked == end_of_round_trip).
+  now = now + QuicTime::Delta::FromMilliseconds(80);
+  sender_->OnCongestionEvent(/*rtt_updated=*/true, 40 * kPkt, now, round3_main,
+                             /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  const QuicBandwidth expected_round_bw =
+      sender_network_model().bandwidth_latest();
+  ASSERT_GT(expected_round_bw, QuicBandwidth::FromKBitsPerSecond(2000));
+  ASSERT_LT(expected_round_bw, sender_network_model().MaxBandwidth());
+
+  // Send and ACK one delayed tail packet to close round 3 with a very low
+  // bandwidth sample (~50 kbps) that overwrites model_.bandwidth_latest().
+  AckedPacketVector round3_tail =
+      send_flight(now, pn, 1, QuicTime::Delta::FromMilliseconds(1), 40 * kPkt);
+  now = now + QuicTime::Delta::FromMilliseconds(200);
+  sender_->OnCongestionEvent(/*rtt_updated=*/true, 41 * kPkt, now, round3_tail,
+                             /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  // Verify the closing sample overwrote bandwidth_latest_ to <10% of the
+  // round's max bandwidth, while early PROBE_RTT's inflight target preserved
+  // the round's max bandwidth (rather than the closing sample or MaxBandwidth).
+  EXPECT_LT(sender_network_model().bandwidth_latest(),
+            expected_round_bw * 0.1f);
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target,
+            sender_network_model().BDP(expected_round_bw, 0.5f));
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       ProbeRttHoldsUntilRoundCompletesWhenRttExceedsDuration) {
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta rtt,
+                                  QuicByteCount extra_in_flight) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0)
+              ? 0
+              : extra_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true,
+        extra_in_flight + static_cast<QuicByteCount>(pkts) * kPkt, now, acked,
+        /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // Expire min_rtt and advance to PROBE_DOWN.
+  now = now + QuicTime::Delta::FromSeconds(11);
+  for (int i = 0;
+       i < 20 && sender_debug_state().probe_bw.phase != ProbePhase::PROBE_DOWN;
+       ++i) {
+    const QuicByteCount extra =
+        sender_debug_state().probe_bw.phase == ProbePhase::PROBE_UP ? 100 * kPkt
+                                                                    : kPkt;
+    drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(300), extra);
+  }
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_EQ(sender_debug_state().probe_bw.phase, ProbePhase::PROBE_DOWN);
+
+  // Send p_trigger followed by p_mid, then ACK only p_trigger with 300ms RTT
+  // so PROBE_DOWN exits into PROBE_RTT, arms exit_time (+200ms), and restarts
+  // the post-drain round with end_of_round_trip == p_mid.
+  const QuicPacketNumber p_trigger(pn++);
+  sender_->OnPacketSent(now, kPkt, p_trigger, kPkt, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(1);
+  const QuicPacketNumber p_mid(pn++);
+  sender_->OnPacketSent(now, 2 * kPkt, p_mid, kPkt, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(300);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/true, 2 * kPkt, now,
+      {AckedPacket(p_trigger, kPkt, std::nullopt)}, /*lost_packets=*/{},
+      /*num_ect=*/0, /*num_ce=*/0);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  const QuicTime exit_time = sender_debug_state().probe_rtt.exit_time;
+  ASSERT_NE(exit_time, QuicTime::Zero());
+
+  // Send p_end after RestartRoundEarly so p_end closes the post-drain round.
+  const QuicPacketNumber p_end(pn++);
+  sender_->OnPacketSent(now, kPkt, p_end, kPkt, HAS_RETRANSMITTABLE_DATA);
+
+  // Mid-round ACK of p_mid at +250ms (> 200ms probe_rtt_duration) must hold
+  // PROBE_RTT because probe_rtt_.round_done is still false.
+  now = now + QuicTime::Delta::FromMilliseconds(250);
+  ASSERT_GT(now, exit_time);
+  sender_->OnCongestionEvent(/*rtt_updated=*/true, 2 * kPkt, now,
+                             {AckedPacket(p_mid, kPkt, std::nullopt)},
+                             /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+
+  // Round-closing ACK of p_end at +300ms completes the round and exits
+  // PROBE_RTT, refreshing min_rtt_timestamp.
+  now = now + QuicTime::Delta::FromMilliseconds(50);
+  sender_->OnCongestionEvent(/*rtt_updated=*/true, kPkt, now,
+                             {AckedPacket(p_end, kPkt, std::nullopt)},
+                             /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(sender_network_model().MinRttTimestamp(), now);
+}
+
+TEST_P(Bbr3DefaultTopologyTest, ProbeRttB3PAAdaptsCwndBetweenHalfAndFullBdp) {
+  SetConnectionOption(kB3PA);
+  EXPECT_TRUE(sender_params().adaptive_probe_rtt_cwnd);
+
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta rtt,
+                                  QuicByteCount extra_in_flight) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0)
+              ? 0
+              : extra_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true,
+        extra_in_flight + static_cast<QuicByteCount>(pkts) * kPkt, now, acked,
+        /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  // Establish PROBE_BW with ~20ms min_rtt and ~20 Mbps max bandwidth (~50 KB
+  // BDP).
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  const QuicTime::Delta pre_entry_min_rtt = sender_debug_state().min_rtt;
+
+  // Expire min_rtt and enter periodic PROBE_RTT from PROBE_DOWN on a clean
+  // ~20ms RTT flight delivering ~2x BDP bytes: adaptive cwnd must clamp to
+  // 1.0x BDP rather than cutting to 0.5x BDP.
+  now = now + QuicTime::Delta::FromSeconds(11);
+  for (int i = 0;
+       i < 20 && sender_debug_state().probe_bw.phase != ProbePhase::PROBE_DOWN;
+       ++i) {
+    const QuicByteCount extra =
+        sender_debug_state().probe_bw.phase == ProbePhase::PROBE_UP ? 100 * kPkt
+                                                                    : kPkt;
+    drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), extra);
+  }
+  ASSERT_EQ(sender_debug_state().probe_bw.phase, ProbePhase::PROBE_DOWN);
+
+  auto send_and_ack_flight = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                          QuicTime::Delta rtt) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      sender_->OnPacketSent(now, (50 + static_cast<QuicByteCount>(i)) * kPkt,
+                            QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    // Keep bytes_in_flight > full_bdp after acking so we remain in PROBE_RTT
+    // across clean, mildly queued, heavily queued, and loss-only events.
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true, (50 + static_cast<QuicByteCount>(pkts)) * kPkt,
+        now, acked, /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  send_and_ack_flight(now, pn, 40, QuicTime::Delta::FromMilliseconds(20));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  const QuicByteCount full_bdp =
+      sender_network_model().MaxBandwidth() * pre_entry_min_rtt;
+  const QuicByteCount half_bdp =
+      std::max(static_cast<QuicByteCount>(full_bdp * 0.5f),
+               bbr3_sender()->GetMinimumCongestionWindow());
+  ASSERT_GT(full_bdp, 2 * half_bdp - 2 * kPkt);
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target, full_bdp);
+
+  // On a mildly queued BDP-scale flight (~1.3x min_rtt), adaptive cwnd scales
+  // smoothly between 0.5x and 1.0x BDP.
+  send_and_ack_flight(now, pn, 20, QuicTime::Delta::FromMilliseconds(26));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  EXPECT_GT(sender_debug_state().probe_rtt.inflight_target, half_bdp);
+  EXPECT_LT(sender_debug_state().probe_rtt.inflight_target, full_bdp);
+
+  // On a heavily queued BDP-scale flight (~3x long-term min_rtt), adaptive
+  // cwnd drops down to the 0.5x BDP floor.
+  send_and_ack_flight(now, pn, 20, QuicTime::Delta::FromMilliseconds(60));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target, half_bdp);
+
+  // On a loss-only event (no valid RTT sample), adaptive cwnd clamps to the
+  // 0.5x BDP floor instead of dropping to zero.
+  const QuicPacketNumber p_lost(pn++);
+  sender_->OnPacketSent(now, 60 * kPkt, p_lost, kPkt, HAS_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(10);
+  sender_->OnCongestionEvent(/*rtt_updated=*/false, 60 * kPkt, now,
+                             /*acked_packets=*/{}, {LostPacket(p_lost, kPkt)},
+                             /*num_ect=*/0, /*num_ce=*/0);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target, half_bdp);
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       ProbeRttB3PAExpiresLongTermMinRttAfterFiveMinutes) {
+  SetConnectionOption(kB3PA);
+  ASSERT_TRUE(sender_params().adaptive_probe_rtt_cwnd);
+
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta rtt,
+                                  QuicByteCount extra_in_flight) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0)
+              ? 0
+              : extra_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true,
+        extra_in_flight + static_cast<QuicByteCount>(pkts) * kPkt, now, acked,
+        /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  // Establish PROBE_BW with ~20ms long-term min_rtt.
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  const QuicTime::Delta initial_min_rtt = sender_debug_state().min_rtt;
+
+  // After 11s (< 300s long-term filter window), a higher 60ms RTT must NOT
+  // expire long_term_min_rtt_filter_, so B3PA still drains to 0.5x of the
+  // ~20ms BDP on entering PROBE_RTT.
+  now = now + QuicTime::Delta::FromSeconds(11);
+  for (int i = 0; i < 20 && sender_debug_state().mode != Bbr2Mode::PROBE_RTT;
+       ++i) {
+    const QuicByteCount extra =
+        sender_debug_state().probe_bw.phase == ProbePhase::PROBE_UP ? 100 * kPkt
+                                                                    : kPkt;
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(60), extra);
+  }
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  const QuicByteCount pre_expiry_bdp =
+      sender_network_model().MaxBandwidth() * initial_min_rtt;
+  const QuicByteCount pre_expiry_half_bdp =
+      std::max(static_cast<QuicByteCount>(pre_expiry_bdp * 0.5f),
+               bbr3_sender()->GetMinimumCongestionWindow());
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target,
+            pre_expiry_half_bdp);
+
+  // Exit PROBE_RTT cleanly with a 60ms RTT sample after probe_rtt_duration.
+  now = now + QuicTime::Delta::FromMilliseconds(200);
+  drive_round(now, pn, 1, QuicTime::Delta::FromMilliseconds(60), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // Advance past the 300s kLongTermMinRttPeriod window: long_term_min_rtt_
+  // must expire and update to the higher ~60ms RTT sample, so the next
+  // periodic PROBE_RTT targets 1.0x of the new ~60ms BDP (> 2x the old BDP).
+  now = now + QuicTime::Delta::FromSeconds(301);
+  for (int i = 0; i < 20 && sender_debug_state().mode != Bbr2Mode::PROBE_RTT;
+       ++i) {
+    const QuicByteCount extra =
+        sender_debug_state().probe_bw.phase == ProbePhase::PROBE_UP ? 100 * kPkt
+                                                                    : kPkt;
+    drive_round(now, pn, 40, QuicTime::Delta::FromMilliseconds(60), extra);
+  }
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  const QuicTime::Delta updated_min_rtt = sender_debug_state().min_rtt;
+  ASSERT_GE(updated_min_rtt, QuicTime::Delta::FromMilliseconds(55));
+  const QuicByteCount old_bdp =
+      sender_network_model().MaxBandwidth() * initial_min_rtt;
+  const QuicByteCount updated_bdp =
+      sender_network_model().MaxBandwidth() * updated_min_rtt;
+  EXPECT_GT(updated_bdp, 2 * old_bdp);
+  EXPECT_EQ(sender_debug_state().probe_rtt.inflight_target, updated_bdp);
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       ProbeRttB3PACombinedWithB3RIResetsLongTermMinRttOnEarlyCommit) {
+  SetConnectionOptions({kB3PA, kB3RI});
+  EXPECT_TRUE(sender_params().adaptive_probe_rtt_cwnd);
+  EXPECT_TRUE(sender_params().detect_early_min_rtt_increase);
+
+  DefaultTopologyParams params;
+  params.local_link = {50000, 1000};
+  params.test_link = {10000, 9000};  // ~20ms base RTT, 10 Mbps (~25 KB BDP).
+  params.switch_queue_capacity_in_bdp = 2.0f;
+  CreateNetwork(params);
+
+  sender_endpoint_.AddBytesToTransfer(80 * 1024 * 1024);
+  simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  ASSERT_LT(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(30));
+
+  // Step propagation RTT to ~80ms (~100 KB BDP) and wait for B3RI early commit.
+  TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return bbr3_sender()->early_min_rtt_increases() >= 1u; },
+      QuicTime::Delta::FromSeconds(4)));
+  ASSERT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
+
+  // Wait for the next periodic PROBE_RTT (~10s later, well inside the 5-minute
+  // long-term filter window). Because B3RI updated long_term_min_rtt_filter_ on
+  // commit, B3PA must target the new ~80ms BDP (~50-100 KB), NOT the stale 20ms
+  // BDP (~12.5-25 KB).
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_RTT; },
+      QuicTime::Delta::FromSeconds(14)));
+  EXPECT_GT(sender_debug_state().probe_rtt.inflight_target, 45u * 1024u);
+}
+
+TEST_P(Bbr3DefaultTopologyTest,
+       EarlyMinRttIncreaseB3RIDoesNotExitOnAckOnlyRoundClose) {
+  SetConnectionOption(kB3RI);
+  constexpr QuicByteCount kPkt = 1280;
+  auto drive_round = [this, kPkt](QuicTime& now, uint64_t& pn, int pkts,
+                                  QuicTime::Delta rtt,
+                                  QuicByteCount extra_in_flight) {
+    AckedPacketVector acked;
+    acked.reserve(pkts);
+    for (int i = 0; i < pkts; ++i) {
+      const QuicByteCount in_flight =
+          (pn == 1 && i == 0)
+              ? 0
+              : extra_in_flight + static_cast<QuicByteCount>(i) * kPkt;
+      sender_->OnPacketSent(now, in_flight, QuicPacketNumber(pn), kPkt,
+                            HAS_RETRANSMITTABLE_DATA);
+      acked.emplace_back(QuicPacketNumber(pn), kPkt, std::nullopt);
+      ++pn;
+      now = now + QuicTime::Delta::FromMicroseconds(500);
+    }
+    now = now + rtt;
+    sender_->OnCongestionEvent(
+        /*rtt_updated=*/true,
+        extra_in_flight + static_cast<QuicByteCount>(pkts) * kPkt, now, acked,
+        /*lost_packets=*/{}, /*num_ect=*/0, /*num_ce=*/0);
+  };
+
+  QuicTime now = SimulatedNow() + QuicTime::Delta::FromSeconds(1);
+  uint64_t pn = 1;
+  for (int i = 0; i < 10; ++i) {
+    drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  }
+  drive_round(now, pn, 4, QuicTime::Delta::FromMilliseconds(20), kPkt);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+
+  // Trigger early PROBE_RTT after 3 consecutive elevated rounds at 80ms. Using
+  // extra_in_flight = 0 on the 3rd round drains bytes_in_flight to 0 on entry
+  // so exit_time is armed immediately while min_rtt_sample remains Infinite().
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), kPkt);
+  drive_round(now, pn, 20, QuicTime::Delta::FromMilliseconds(80), 0);
+  ASSERT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+
+  // Send and ACK a non-retransmittable (ACK-only) packet past exit_time: it
+  // closes the round (end_of_round_trip = true) without producing a bandwidth
+  // sampler RTT sample, so early PROBE_RTT must NOT exit yet.
+  const QuicPacketNumber ack_only_pn(pn++);
+  sender_->OnPacketSent(now, /*bytes_in_flight=*/0, ack_only_pn, 32,
+                        NO_RETRANSMITTABLE_DATA);
+  now = now + QuicTime::Delta::FromMilliseconds(250);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/false, /*prior_in_flight=*/0, now,
+      {AckedPacket(ack_only_pn, 0, std::nullopt)}, /*lost_packets=*/{},
+      /*num_ect=*/0, /*num_ce=*/0);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 0u);
+
+  // Exiting quiescence via a new data packet must also stay in PROBE_RTT until
+  // a valid post-drain RTT sample is collected.
+  const QuicPacketNumber data_pn(pn++);
+  now = now + QuicTime::Delta::FromMilliseconds(250);
+  sender_->OnPacketSent(now, /*bytes_in_flight=*/0, data_pn, kPkt,
+                        HAS_RETRANSMITTABLE_DATA);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_RTT);
+
+  // ACKing the post-drain data packet supplies the valid 80ms RTT sample,
+  // exiting early PROBE_RTT and committing the upward min_rtt shift.
+  now = now + QuicTime::Delta::FromMilliseconds(80);
+  sender_->OnCongestionEvent(
+      /*rtt_updated=*/true, kPkt, now,
+      {AckedPacket(data_pn, kPkt, std::nullopt)}, /*lost_packets=*/{},
+      /*num_ect=*/0, /*num_ce=*/0);
+  EXPECT_EQ(sender_debug_state().mode, Bbr2Mode::PROBE_BW);
+  EXPECT_EQ(bbr3_sender()->early_min_rtt_increases(), 1u);
+  EXPECT_GE(sender_debug_state().min_rtt,
+            QuicTime::Delta::FromMilliseconds(75));
 }
 
 }  // namespace

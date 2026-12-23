@@ -5,7 +5,9 @@
 #include "quiche/quic/core/congestion_control/bbr3_sender.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -27,6 +29,11 @@ namespace quic {
 namespace {
 
 const int kMaxModeChangesPerCongestionEvent = 4;
+
+bool IsValidRtt(QuicTime::Delta rtt) {
+  return rtt > QuicTime::Delta::Zero() && !rtt.IsInfinite();
+}
+
 }  // namespace
 
 Bbr3Sender::Bbr3Sender(QuicTime now, const RttStats* rtt_stats,
@@ -185,6 +192,19 @@ void Bbr3Sender::ApplyConnectionOptions(
   if (ContainsQuicTag(connection_options, kB3NP)) {
     params_.enable_precautionary_probing = false;
   }
+  if (ContainsQuicTag(connection_options, kB3P7)) {
+    params_.probe_rtt_inflight_target_bdp_fraction = 0.75f;
+  }
+  if (ContainsQuicTag(connection_options, kB3PA)) {
+    params_.adaptive_probe_rtt_cwnd = true;
+    if (model_.MinRttTimestamp() != QuicTime::Zero()) {
+      long_term_min_rtt_filter_.Update(model_.MinRtt(),
+                                       model_.MinRttTimestamp());
+    }
+  }
+  if (ContainsQuicTag(connection_options, kB3RI)) {
+    params_.detect_early_min_rtt_increase = true;
+  }
 }
 
 Limits<QuicByteCount> Bbr3Sender::GetCwndLimitsByMode() const {
@@ -286,6 +306,14 @@ void Bbr3Sender::OnCongestionEvent(bool /*rtt_updated*/,
 
   model_.OnCongestionEventStart(event_time, acked_packets, lost_packets,
                                 &congestion_event);
+  if (params_.adaptive_probe_rtt_cwnd &&
+      IsValidRtt(congestion_event.sample_min_rtt)) {
+    long_term_min_rtt_filter_.Update(congestion_event.sample_min_rtt,
+                                     event_time);
+  }
+  if (congestion_event.bytes_lost > 0) {
+    early_probe_rtt_elevated_rounds_ = 0;
+  }
 
   if (InSlowStart()) {
     if (!lost_packets.empty()) {
@@ -546,6 +574,10 @@ void Bbr3Sender::OnExitQuiescence(QuicTime now) {
     return;
   }
 
+  if (now - last_quiescence_start_ >= params_.probe_rtt_duration) {
+    early_probe_rtt_elevated_rounds_ = 0;
+  }
+
   Bbr2Mode prev_mode = mode_;
   switch (mode_) {
     case Bbr2Mode::STARTUP:
@@ -558,7 +590,11 @@ void Bbr3Sender::OnExitQuiescence(QuicTime now) {
       model_.PostponeMinRttTimestamp(now - last_quiescence_start_);
       break;
     case Bbr2Mode::PROBE_RTT:
-      if (now > probe_rtt_.exit_time) {
+      if (probe_rtt_.exit_time != QuicTime::Zero() &&
+          now > probe_rtt_.exit_time &&
+          (!IsValidRtt(probe_rtt_.early_ref_rtt) ||
+           (probe_rtt_.round_done && IsValidRtt(probe_rtt_.min_rtt_sample)))) {
+        ExitProbeRtt(now);
         mode_ = Bbr2Mode::PROBE_BW;
       }
       break;
@@ -748,6 +784,10 @@ Bbr2Mode Bbr3Sender::OnCongestionEventProbeBw(
     }
   }
 
+  if (MaybeTriggerEarlyProbeRtt(congestion_event)) {
+    return Bbr2Mode::PROBE_RTT;
+  }
+
   bool switch_to_probe_rtt = false;
 
   if (probe_bw_.phase == ProbePhase::PROBE_UP) {
@@ -755,9 +795,14 @@ Bbr2Mode Bbr3Sender::OnCongestionEventProbeBw(
   } else if (probe_bw_.phase == ProbePhase::PROBE_DOWN) {
     UpdateProbeDown(prior_in_flight, congestion_event);
     // Maybe transition to PROBE_RTT at the end of this cycle.
-    if (probe_bw_.phase != ProbePhase::PROBE_DOWN &&
-        model_.MaybeExpireMinRtt(congestion_event)) {
-      switch_to_probe_rtt = true;
+    if (probe_bw_.phase != ProbePhase::PROBE_DOWN) {
+      // Per draft-ietf-ccwg-bbr (PR #125), compute BBR.probe_rtt_cwnd from the
+      // pre-expiration min_rtt before MaybeExpireMinRtt overwrites min_rtt.
+      const QuicByteCount prior_probe_rtt_cwnd = InflightTarget();
+      if (model_.MaybeExpireMinRtt(congestion_event)) {
+        probe_rtt_.cwnd = prior_probe_rtt_cwnd;
+        switch_to_probe_rtt = true;
+      }
     }
   } else if (probe_bw_.phase == ProbePhase::PROBE_CRUISE) {
     UpdateProbeCruise(congestion_event);
@@ -770,6 +815,7 @@ Bbr2Mode Bbr3Sender::OnCongestionEventProbeBw(
   if (switch_to_probe_rtt) {
     return Bbr2Mode::PROBE_RTT;
   }
+
   model_.set_pacing_gain(PacingGainForPhase(probe_bw_.phase));
   if (probe_bw_.phase == ProbePhase::PROBE_UP) {
     model_.set_cwnd_gain(params_.probe_up_cwnd_gain);
@@ -1176,18 +1222,20 @@ void Bbr3Sender::EnterProbeDown(bool probed_too_high, bool precautionary,
     model_.clear_bandwidth_lo();
   }
 
-  // Pick probe wait time.
+  ResetProbeWaitTime();
+  probe_bw_.probe_up_bytes = std::numeric_limits<QuicByteCount>::max();
+  probe_bw_.is_bw_probe_stopping = true;
+  model_.RestartRoundEarly();
+}
+
+void Bbr3Sender::ResetProbeWaitTime() {
   probe_bw_.rounds_since_probe =
       RandomUint64(params_.probe_bw_max_probe_rand_rounds);
   probe_bw_.probe_wait_time =
       params_.probe_bw_probe_base_duration +
       QuicTime::Delta::FromMicroseconds(RandomUint64(
           params_.probe_bw_probe_max_rand_duration.ToMicroseconds()));
-
-  probe_bw_.probe_up_bytes = std::numeric_limits<QuicByteCount>::max();
   probe_bw_.has_advanced_max_bw = false;
-  probe_bw_.is_bw_probe_stopping = true;
-  model_.RestartRoundEarly();
 }
 
 void Bbr3Sender::EnterProbeCruise(QuicTime now) {
@@ -1252,21 +1300,93 @@ void Bbr3Sender::EnterProbeUp(QuicTime now) {
 }
 
 void Bbr3Sender::EnterProbeRtt() {
-  model_.set_pacing_gain(1.0);
-  model_.set_cwnd_gain(1.0);
   probe_rtt_.exit_time = QuicTime::Zero();
+  probe_rtt_.round_done = false;
+  probe_rtt_.min_rtt_sample = QuicTime::Delta::Infinite();
+  probe_rtt_.prior_min_rtt = model_.MinRtt();
+  early_probe_rtt_elevated_rounds_ = 0;
   probe_bw_.is_bw_probe_stopping = false;
   probe_bw_.is_sample_from_probing = false;
   probe_bw_.prev_probe_precautionary = false;
+  model_.set_pacing_gain(1.0);
+  model_.set_cwnd_gain(1.0);
+}
+
+void Bbr3Sender::ExitProbeRtt(QuicTime now) {
+  const QuicTime::Delta prior = probe_rtt_.prior_min_rtt;
+  const QuicTime::Delta early_ref = probe_rtt_.early_ref_rtt;
+  const QuicTime::Delta min_rtt_sample = probe_rtt_.min_rtt_sample;
+  const QuicTime::Delta cur = model_.MinRtt();
+  probe_rtt_ = {};
+
+  if (!IsValidRtt(early_ref)) {
+    // Per draft-ietf-ccwg-bbr CheckProbeRTTDone(), refresh min_rtt_stamp on
+    // exit so the next periodic PROBE_RTT is scheduled from exit time.
+    model_.ForceUpdateMinRtt(cur, now);
+    return;
+  }
+
+  // Preserve any lower min_rtt observed while draining before exit_time armed.
+  const QuicTime::Delta sample =
+      (IsValidRtt(cur) && IsValidRtt(prior) && cur < prior)
+          ? std::min(min_rtt_sample, cur)
+          : min_rtt_sample;
+
+  // Rate-limit early PROBE_RTT drains (2.5s cooldown for a 10s period) so
+  // persistent queues or repeated spikes cannot cause frequent drains.
+  early_probe_rtt_cooldown_until_ = now + params_.probe_rtt_period * 0.25f;
+  // Commit an upward min_rtt shift only if the post-drain RTT still exceeds
+  // 1.5x prior min_rtt (plus ACK aggregation delay) and stayed within 15% of
+  // the pre-drain round min RTT (distinguishing a propagation shift from a
+  // standing queue that drained during PROBE_RTT).
+  if (IsValidRtt(sample) && IsValidRtt(prior)) {
+    if (sample > prior * 1.5f + model_.AckAggregationDelay() &&
+        sample >= early_ref * 0.85f) {
+      model_.ForceUpdateMinRtt(sample, now);
+      if (params_.adaptive_probe_rtt_cwnd) {
+        long_term_min_rtt_filter_.Reset(sample, now);
+      }
+      ++early_min_rtt_increases_;
+    } else if (sample <= prior || model_.IsMinRttExpired(now)) {
+      model_.ForceUpdateMinRtt(sample, now);
+    } else if (sample <= prior * 1.25f) {
+      // Early drain confirmed min_rtt is near prior; refresh timestamp without
+      // inflating min_rtt to avoid a back-to-back periodic PROBE_RTT.
+      model_.ForceUpdateMinRtt(prior, now);
+    }
+  } else if (model_.IsMinRttExpired(now)) {
+    model_.ForceUpdateMinRtt(cur, now);
+  }
 }
 
 Bbr2Mode Bbr3Sender::OnCongestionEventProbeRtt(
     const Bbr2CongestionEvent& congestion_event) {
+  if (params_.adaptive_probe_rtt_cwnd &&
+      !IsValidRtt(probe_rtt_.early_ref_rtt)) {
+    const QuicTime::Delta min_rtt = long_term_min_rtt_filter_.GetBest();
+    const QuicTime::Delta rtt = congestion_event.sample_min_rtt;
+    const QuicByteCount bdp =
+        IsValidRtt(min_rtt) ? model_.MaxBandwidth() * min_rtt : 0;
+    const QuicByteCount lo =
+        std::max(static_cast<QuicByteCount>(
+                     bdp * params_.probe_rtt_inflight_target_bdp_fraction),
+                 GetMinimumCongestionWindow());
+    QuicByteCount cwnd = 0;
+    if (IsValidRtt(min_rtt) && IsValidRtt(rtt) &&
+        congestion_event.bytes_delivered > 0) {
+      cwnd = static_cast<QuicByteCount>(
+          std::ceil(static_cast<double>(congestion_event.bytes_delivered) *
+                    min_rtt.ToMicroseconds() / rtt.ToMicroseconds()));
+    }
+    probe_rtt_.cwnd = std::clamp(cwnd, lo, std::max(lo, bdp));
+  }
   if (probe_rtt_.exit_time == QuicTime::Zero()) {
     if (congestion_event.bytes_in_flight <= InflightTarget() ||
         congestion_event.bytes_in_flight <= GetMinimumCongestionWindow()) {
       probe_rtt_.exit_time =
           congestion_event.event_time + params_.probe_rtt_duration;
+      probe_rtt_.round_done = false;
+      model_.RestartRoundEarly();
       QUIC_DVLOG(2) << this << " PROBE_RTT exit time set to "
                     << probe_rtt_.exit_time
                     << ". bytes_inflight:" << congestion_event.bytes_in_flight
@@ -1278,14 +1398,82 @@ Bbr2Mode Bbr3Sender::OnCongestionEventProbeRtt(
     return Bbr2Mode::PROBE_RTT;
   }
 
-  return congestion_event.event_time > probe_rtt_.exit_time
-             ? Bbr2Mode::PROBE_BW
-             : Bbr2Mode::PROBE_RTT;
+  if (IsValidRtt(probe_rtt_.early_ref_rtt) &&
+      IsValidRtt(congestion_event.sample_min_rtt)) {
+    probe_rtt_.min_rtt_sample =
+        std::min(probe_rtt_.min_rtt_sample, congestion_event.sample_min_rtt);
+  }
+  if (congestion_event.end_of_round_trip) {
+    probe_rtt_.round_done = true;
+  }
+  if (probe_rtt_.round_done &&
+      congestion_event.event_time > probe_rtt_.exit_time &&
+      (!IsValidRtt(probe_rtt_.early_ref_rtt) ||
+       IsValidRtt(probe_rtt_.min_rtt_sample))) {
+    ExitProbeRtt(congestion_event.event_time);
+    return Bbr2Mode::PROBE_BW;
+  }
+  return Bbr2Mode::PROBE_RTT;
+}
+
+bool Bbr3Sender::MaybeTriggerEarlyProbeRtt(
+    const Bbr2CongestionEvent& congestion_event) {
+  if (!params_.detect_early_min_rtt_increase ||
+      !congestion_event.end_of_round_trip ||
+      model_.IsMinRttExpired(congestion_event.event_time)) {
+    return false;
+  }
+  const QuicTime::Delta min_rtt = model_.MinRtt();
+  const QuicTime::Delta round_min_rtt = model_.min_rtt_in_round();
+  const QuicByteCount bdp = model_.BDP();
+  // Require lossless, BDP-scale rounds whose min RTT stays above BBRv3's own
+  // max self-induced RTT (probe_up_cwnd_gain * min_rtt + ACK aggregation delay)
+  // so low-inflight app-limited flows, normal PROBE_UP cycles, and ACK bursts
+  // do not trigger unnecessary early drains.
+  const bool eligible =
+      congestion_event.event_time >= early_probe_rtt_cooldown_until_ &&
+      IsValidRtt(min_rtt) && IsValidRtt(round_min_rtt) &&
+      model_.loss_events_in_round() == 0 && bdp > 0 &&
+      std::max(model_.max_bytes_delivered_in_round(),
+               congestion_event.prior_bytes_in_flight) >= bdp &&
+      round_min_rtt >
+          params_.probe_up_cwnd_gain * min_rtt + model_.AckAggregationDelay();
+  if (!eligible) {
+    early_probe_rtt_elevated_rounds_ = 0;
+    return false;
+  }
+  // Require 3 consecutive elevated rounds to filter transient delay spikes.
+  if (++early_probe_rtt_elevated_rounds_ < 3) {
+    return false;
+  }
+  const QuicBandwidth drain_bw =
+      !congestion_event.round_max_bandwidth.IsZero()
+          ? std::min(model_.MaxBandwidth(),
+                     congestion_event.round_max_bandwidth)
+          : model_.MaxBandwidth();
+  probe_rtt_.cwnd =
+      model_.BDP(drain_bw, params_.probe_rtt_inflight_target_bdp_fraction);
+  probe_rtt_.early_ref_rtt = round_min_rtt;
+  early_probe_rtt_elevated_rounds_ = 0;
+  // Resume in PROBE_CRUISE with a fresh probe cycle after PROBE_RTT so an
+  // early upward min_rtt commit does not immediately burst into PROBE_UP with
+  // stale probe-wait state or skip AdvanceMaxBandwidthFilter().
+  if (probe_bw_.phase != ProbePhase::PROBE_CRUISE) {
+    EnterProbeCruise(congestion_event.event_time);
+  }
+  ResetProbeWaitTime();
+  return true;
 }
 
 QuicByteCount Bbr3Sender::InflightTarget() const {
-  return model_.BDP(model_.MaxBandwidth(),
-                    params_.probe_rtt_inflight_target_bdp_fraction);
+  if (params_.adaptive_probe_rtt_cwnd &&
+      !IsValidRtt(probe_rtt_.early_ref_rtt) &&
+      probe_rtt_.cwnd != std::numeric_limits<QuicByteCount>::max()) {
+    return probe_rtt_.cwnd;
+  }
+  return std::min(model_.BDP(model_.MaxBandwidth(),
+                             params_.probe_rtt_inflight_target_bdp_fraction),
+                  probe_rtt_.cwnd);
 }
 
 float Bbr3Sender::PacingGainForPhase(ProbePhase phase) const {

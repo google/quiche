@@ -6,6 +6,7 @@
 #define QUICHE_QUIC_CORE_CONGESTION_CONTROL_BBR3_SENDER_H_
 
 #include <cstdint>
+#include <limits>
 
 #include "quiche/quic/core/congestion_control/bandwidth_sampler.h"
 #include "quiche/quic/core/congestion_control/bbr2_misc.h"
@@ -116,6 +117,8 @@ class QUICHE_EXPORT Bbr3Sender final : public SendAlgorithmInterface {
 
   const Bbr2NetworkModel& GetNetworkModel() const { return model_; }
 
+  uint64_t early_min_rtt_increases() const { return early_min_rtt_increases_; }
+
  private:
   void UpdatePacingRate(QuicByteCount bytes_acked);
   void UpdateCongestionWindow(QuicByteCount bytes_acked);
@@ -172,9 +175,12 @@ class QUICHE_EXPORT Bbr3Sender final : public SendAlgorithmInterface {
   float PacingGainForPhase(ProbePhase phase) const;
 
   void EnterProbeRtt();
+  void ExitProbeRtt(QuicTime now);
   Bbr2Mode OnCongestionEventProbeRtt(
       const Bbr2CongestionEvent& congestion_event);
   QuicByteCount InflightTarget() const;
+  void ResetProbeWaitTime();
+  bool MaybeTriggerEarlyProbeRtt(const Bbr2CongestionEvent& congestion_event);
 
   uint64_t RandomUint64(uint64_t max) const {
     return random_->RandUint64() % max;
@@ -240,14 +246,32 @@ class QUICHE_EXPORT Bbr3Sender final : public SendAlgorithmInterface {
   // Probe RTT state.
   struct ProbeRTTState {
     QuicTime exit_time = QuicTime::Zero();
+    bool round_done = false;
+    // Pre-expiration drain target (draft-ietf-ccwg-bbr BBR.probe_rtt_cwnd),
+    // adaptive target ('B3PA'), or round-bandwidth-bounded target ('B3RI').
+    QuicByteCount cwnd = std::numeric_limits<QuicByteCount>::max();
+    // Early PROBE_RTT ('B3RI') state; early_ref_rtt is non-infinite iff active.
+    QuicTime::Delta min_rtt_sample = QuicTime::Delta::Infinite();
+    QuicTime::Delta prior_min_rtt = QuicTime::Delta::Infinite();
+    QuicTime::Delta early_ref_rtt = QuicTime::Delta::Infinite();
   } probe_rtt_;
+
+  // 5-minute min_rtt filter used by adaptive PROBE_RTT ('B3PA').
+  WindowedFilter<QuicTime::Delta, MinFilter<QuicTime::Delta>, QuicTime,
+                 QuicTime::Delta>
+      long_term_min_rtt_filter_{QuicTime::Delta::FromSeconds(300),
+                                QuicTime::Delta::Zero(), QuicTime::Zero()};
+
+  // Early PROBE_RTT trigger state ('B3RI').
+  uint32_t early_probe_rtt_elevated_rounds_ = 0;
+  QuicTime early_probe_rtt_cooldown_until_ = QuicTime::Zero();
+  uint64_t early_min_rtt_increases_ = 0;
 
   bool has_non_app_limited_sample_ = false;
 
   // Debug only.
   bool last_sample_is_app_limited_;
 };
-
 
 }  // namespace quic
 
