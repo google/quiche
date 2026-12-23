@@ -98,6 +98,16 @@ void StripLeft(absl::string_view& s, T remove) {
   s.remove_prefix(i);
 }
 
+// Returns `true` if the string is a valid Token value ([RFC8941] 4.1.7).
+bool IsValidToken(absl::string_view str) {
+  if (str.empty() ||
+      !(absl::ascii_isalpha(str.front()) || str.front() == '*')) {
+    return false;
+  }
+  // Start at index 1 since the first character has already been validated.
+  return str.find_first_not_of(kTokenChars, 1) == absl::string_view::npos;
+}
+
 // Parser for (a subset of) Structured Headers for HTTP defined in [SH09] and
 // [RFC8941]. [SH09] compatibility is retained for use by Web Packaging, and can
 // be removed once that spec is updated, and users have migrated to new headers.
@@ -815,16 +825,6 @@ absl::string_view ItemTypeToString(Item::ItemType type) {
       return "boolean";
   }
   return "[invalid type]";
-}
-
-bool IsValidToken(absl::string_view str) {
-  // Validate Token value per [RFC8941] 4.1.7.
-  if (str.empty() ||
-      !(absl::ascii_isalpha(str.front()) || str.front() == '*')) {
-    return false;
-  }
-  // Start at index 1 since the first character has already been validated.
-  return str.find_first_not_of(kTokenChars, 1) == absl::string_view::npos;
 }
 
 Item::Item() noexcept = default;

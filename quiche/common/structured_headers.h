@@ -233,9 +233,6 @@ class QUICHE_EXPORT Item {
 // Returns a human-readable representation of an ItemType.
 QUICHE_EXPORT absl::string_view ItemTypeToString(Item::ItemType type);
 
-// Returns `true` if the string is a valid Token value.
-QUICHE_EXPORT bool IsValidToken(absl::string_view str);
-
 // Holds a ParameterizedIdentifier (draft 9 only). The contained Item must be a
 // Token, and there may be any number of parameters. Parameter ordering is not
 // significant.
