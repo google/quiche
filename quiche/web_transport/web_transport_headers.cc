@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -190,8 +191,11 @@ absl::StatusOr<std::string> SerializeInitHeader(
   std::vector<DictionaryMember> members;
   members.reserve(kInitHeaderFields.size());
   for (const auto& [field_name, field_accessor] : kInitHeaderFields) {
-    members.emplace_back(field_name,
-                         Item(static_cast<int64_t>(header.*field_accessor)));
+    const uint64_t value = header.*field_accessor;
+    if (std::cmp_greater(value, std::numeric_limits<int64_t>::max())) {
+      return absl::InternalError("Failed to serialize the dictionary");
+    }
+    members.emplace_back(field_name, Item(static_cast<int64_t>(value)));
   }
   std::optional<std::string> result =
       quiche::structured_headers::SerializeDictionary(

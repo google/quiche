@@ -4,7 +4,9 @@
 
 #include "quiche/web_transport/web_transport_headers.h"
 
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -126,6 +128,24 @@ TEST(WebTransportHeaders, SerializeInitHeader) {
   test_header.initial_outgoing_bidi_limit = 400;
   EXPECT_THAT(SerializeInitHeader(test_header),
               IsOkAndHolds("u=100, bl=200, br=400"));
+
+  WebTransportInitHeader max_valid_header;
+  max_valid_header.initial_unidi_limit = 999'999'999'999'999;
+  EXPECT_THAT(SerializeInitHeader(max_valid_header),
+              IsOkAndHolds("u=999999999999999, bl=0, br=0"));
+
+  for (const uint64_t out_of_range : {
+           uint64_t{1'000'000'000'000'000},
+           uint64_t{1} << 63,
+           std::numeric_limits<uint64_t>::max() - 999'999'999'999'998,
+           std::numeric_limits<uint64_t>::max(),
+       }) {
+    WebTransportInitHeader overflow_header;
+    overflow_header.initial_unidi_limit = out_of_range;
+    EXPECT_THAT(SerializeInitHeader(overflow_header),
+                StatusIs(absl::StatusCode::kInternal))
+        << "value=" << out_of_range;
+  }
 }
 
 // Helper to sidestep the fact that calling ValidateSubprotocolList directly
