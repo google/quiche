@@ -342,10 +342,6 @@ size_t QuicSpdyStream::WriteHeaders(
     }
   }
 
-  if (connect_ip_visitor_ != nullptr) {
-    connect_ip_visitor_->OnHeadersWritten();
-  }
-
   return bytes_written;
 }
 

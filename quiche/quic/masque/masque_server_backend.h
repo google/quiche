@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <list>
-#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,7 +19,6 @@
 #include "quiche/quic/masque/masque_utils.h"
 #include "quiche/quic/platform/api/quic_export.h"
 #include "quiche/quic/platform/api/quic_ip_address.h"
-#include "quiche/quic/tools/quic_backend_response.h"
 #include "quiche/quic/tools/quic_memory_cache_backend.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
 #include "quiche/common/http/http_header_block.h"
@@ -35,9 +33,12 @@ class QUIC_NO_EXPORT MasqueServerBackend : public QuicMemoryCacheBackend {
   // instance.
   class QUIC_NO_EXPORT BackendClient {
    public:
-    virtual std::unique_ptr<QuicBackendResponse> HandleMasqueRequest(
+    // If the request is handled, sends the response via `request_handler` and
+    // returns true. Otherwise does not send a response and returns false to
+    // fall back to the default backend.
+    virtual bool HandleMasqueRequest(
         const quiche::HttpHeaderBlock& request_headers,
-        QuicSimpleServerBackend::RequestHandler* request_handler) = 0;
+        QuicSimpleServerBackend::RequestHandler& request_handler) = 0;
     virtual QuicSpdySession* GetQuicSpdySession() = 0;
     virtual ~BackendClient() = default;
   };
@@ -121,11 +122,7 @@ class QUIC_NO_EXPORT MasqueServerBackend : public QuicMemoryCacheBackend {
   MasqueMode masque_mode_;
   std::string server_authority_;
 
-  struct QUIC_NO_EXPORT BackendClientState {
-    BackendClient* backend_client;
-    std::vector<std::unique_ptr<QuicBackendResponse>> responses;
-  };
-  std::vector<BackendClientState> backend_client_states_;
+  std::vector<BackendClient*> backend_clients_;
   uint8_t connect_ip_next_client_ip_[4];
   struct QUIC_NO_EXPORT ConcealedAuthCredential {
     std::string key_id;

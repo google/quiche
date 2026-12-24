@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <limits>
 #include <list>
-#include <memory>
 
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -32,9 +31,7 @@
 #include "quiche/quic/masque/masque_server_backend.h"
 #include "quiche/quic/masque/masque_utils.h"
 #include "quiche/quic/platform/api/quic_export.h"
-#include "quiche/quic/platform/api/quic_ip_address.h"
 #include "quiche/quic/platform/api/quic_socket_address.h"
-#include "quiche/quic/tools/quic_backend_response.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
 #include "quiche/quic/tools/quic_simple_server_session.h"
 #include "quiche/common/capsule.h"
@@ -73,9 +70,9 @@ class QUIC_NO_EXPORT MasqueServerSession
   void OnStreamClosed(QuicStreamId stream_id) override;
 
   // From MasqueServerBackend::BackendClient.
-  std::unique_ptr<QuicBackendResponse> HandleMasqueRequest(
+  bool HandleMasqueRequest(
       const quiche::HttpHeaderBlock& request_headers,
-      QuicSimpleServerBackend::RequestHandler* request_handler) override;
+      QuicSimpleServerBackend::RequestHandler& request_handler) override;
   QuicSpdySession* GetQuicSpdySession() override;
 
   // From QuicSocketEventListener.
@@ -83,9 +80,6 @@ class QUIC_NO_EXPORT MasqueServerSession
                      QuicSocketEventMask events) override;
 
   QuicEventLoop* event_loop() const { return event_loop_; }
-  MasqueServerBackend* masque_server_backend() const {
-    return masque_server_backend_;
-  }
 
   // Send DNS_ASSIGN capsule to all active CONNECT-IP client streams.
   void SendDnsAssignCapsule(const DnsAssignCapsule& capsule);
@@ -100,10 +94,14 @@ class QUIC_NO_EXPORT MasqueServerSession
                                   QuicSocketEventMask events);
   bool HandleConnectEthernetSocketEvent(QuicUdpSocketFd fd,
                                         QuicSocketEventMask events);
-  std::unique_ptr<QuicBackendResponse> MaybeCheckConcealedAuth(
+  // If concealed authentication is enabled, validates the request and sends an
+  // error response via `request_handler` on failure. Returns true if the
+  // request is authorized (or concealed auth is disabled), or false if an error
+  // response was sent.
+  bool MaybeCheckConcealedAuthOrSendError(
       const quiche::HttpHeaderBlock& request_headers,
       absl::string_view authority, absl::string_view scheme,
-      QuicSimpleServerBackend::RequestHandler* request_handler);
+      QuicSimpleServerBackend::RequestHandler& request_handler);
 
   // State that the MasqueServerSession keeps for each CONNECT-UDP request.
   class QUIC_NO_EXPORT ConnectUdpServerState
@@ -172,8 +170,7 @@ class QUIC_NO_EXPORT MasqueServerSession
    public:
     // ConnectIpServerState takes ownership of |fd|. It will unregister it
     // from |event_loop| and close the file descriptor when destructed.
-    explicit ConnectIpServerState(QuicIpAddress client_ip,
-                                  QuicSpdyStream* stream, QuicUdpSocketFd fd,
+    explicit ConnectIpServerState(QuicSpdyStream* stream, QuicUdpSocketFd fd,
                                   MasqueServerSession* masque_session);
 
     ~ConnectIpServerState();
@@ -202,10 +199,8 @@ class QUIC_NO_EXPORT MasqueServerSession
         const quiche::RouteAdvertisementCapsule& capsule) override;
     virtual bool OnDnsAssignCapsule(const DnsAssignCapsule& capsule);
     virtual bool OnPref64Capsule(const Pref64Capsule& capsule);
-    void OnHeadersWritten() override;
 
    private:
-    QuicIpAddress client_ip_;
     QuicSpdyStream* stream_;
     QuicUdpSocketFd fd_;                   // Owned.
     MasqueServerSession* masque_session_;  // Unowned.

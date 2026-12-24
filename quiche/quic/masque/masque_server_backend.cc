@@ -6,9 +6,7 @@
 
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/strings/escaping.h"
@@ -20,7 +18,6 @@
 #include "quiche/quic/platform/api/quic_bug_tracker.h"
 #include "quiche/quic/platform/api/quic_ip_address.h"
 #include "quiche/quic/platform/api/quic_logging.h"
-#include "quiche/quic/tools/quic_backend_response.h"
 #include "quiche/quic/tools/quic_memory_cache_backend.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
 #include "quiche/common/http/http_header_block.h"
@@ -82,14 +79,12 @@ bool MasqueServerBackend::MaybeHandleMasqueRequest(
   }
 
   BackendClient* backend_client = nullptr;
-  std::vector<std::unique_ptr<QuicBackendResponse>>* responses = nullptr;
-  for (BackendClientState& state : backend_client_states_) {
-    if (state.backend_client->GetQuicSpdySession() !=
+  for (BackendClient* client : backend_clients_) {
+    if (client->GetQuicSpdySession() ==
         request_handler->GetStream()->spdy_session()) {
-      continue;
+      backend_client = client;
+      break;
     }
-    backend_client = state.backend_client;
-    responses = &state.responses;
   }
   if (backend_client == nullptr) {
     QUIC_LOG(ERROR) << "Could not find backend client for "
@@ -98,21 +93,16 @@ bool MasqueServerBackend::MaybeHandleMasqueRequest(
     return false;
   }
 
-  std::unique_ptr<QuicBackendResponse> response =
-      backend_client->HandleMasqueRequest(request_headers, request_handler);
-  if (response == nullptr) {
+  QUIC_DLOG(INFO) << "Handling MASQUE request for "
+                  << request_handler->connection_id()
+                  << request_headers.DebugString();
+
+  if (!backend_client->HandleMasqueRequest(request_headers, *request_handler)) {
     QUIC_LOG(ERROR) << "Backend client did not process request for "
                     << request_handler->connection_id()
                     << request_headers.DebugString();
     return false;
   }
-
-  QUIC_DLOG(INFO) << "Sending MASQUE response for "
-                  << request_handler->connection_id()
-                  << request_headers.DebugString();
-
-  request_handler->OnResponseBackendComplete(response.get());
-  responses->emplace_back(std::move(response));
 
   return true;
 }
@@ -153,20 +143,15 @@ void MasqueServerBackend::CloseBackendResponseStream(
 void MasqueServerBackend::RegisterBackendClient(BackendClient* backend_client) {
   QUIC_DLOG(INFO) << "Registering backend client for "
                   << backend_client->GetQuicSpdySession()->connection_id();
-  backend_client_states_.push_back(BackendClientState{backend_client, {}});
+  backend_clients_.push_back(backend_client);
 }
 
 void MasqueServerBackend::RemoveBackendClient(BackendClient* backend_client) {
   QUIC_DLOG(INFO) << "Removing backend client for "
                   << backend_client->GetQuicSpdySession()->connection_id();
-  backend_client_states_.erase(
-      std::remove_if(backend_client_states_.begin(),
-                     backend_client_states_.end(),
-                     [backend_client](BackendClientState& state) {
-                       return state.backend_client->GetQuicSpdySession() ==
-                              backend_client->GetQuicSpdySession();
-                     }),
-      backend_client_states_.end());
+  std::erase_if(backend_clients_, [backend_client](BackendClient* client) {
+    return client->GetQuicSpdySession() == backend_client->GetQuicSpdySession();
+  });
 }
 
 QuicIpAddress MasqueServerBackend::GetNextClientIpAddress() {

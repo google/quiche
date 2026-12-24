@@ -940,8 +940,6 @@ bool MasqueClientSession::ConnectIpClientState::OnRouteAdvertisementCapsule(
   return encapsulated_ip_session_->OnRouteAdvertisementCapsule(capsule);
 }
 
-void MasqueClientSession::ConnectIpClientState::OnHeadersWritten() {}
-
 // ConnectEthernetClientState
 
 MasqueClientSession::ConnectEthernetClientState::ConnectEthernetClientState(

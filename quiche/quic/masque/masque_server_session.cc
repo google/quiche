@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -131,15 +130,57 @@ class FdWrapper {
   QuicUdpSocketFd fd_;
 };
 
-std::unique_ptr<QuicBackendResponse> CreateBackendErrorResponse(
+void SendBackendErrorResponse(
+    QuicSimpleServerBackend::RequestHandler& request_handler,
     absl::string_view status, absl::string_view error_details) {
   quiche::HttpHeaderBlock response_headers;
   response_headers[":status"] = status;
-  response_headers["masque-debug-info"] = error_details;
-  auto response = std::make_unique<QuicBackendResponse>();
-  response->set_response_type(QuicBackendResponse::REGULAR_RESPONSE);
-  response->set_headers(std::move(response_headers));
-  return response;
+  response_headers["masque-debug-info"] = absl::CEscape(error_details);
+  QuicBackendResponse response;
+  response.set_response_type(QuicBackendResponse::REGULAR_RESPONSE);
+  response.set_headers(std::move(response_headers));
+  request_handler.OnResponseBackendComplete(&response);
+}
+
+void SendIncompleteBackendResponse(
+    QuicSimpleServerBackend::RequestHandler& request_handler,
+    quiche::HttpHeaderBlock response_headers) {
+  QuicBackendResponse response;
+  response.set_response_type(QuicBackendResponse::INCOMPLETE_RESPONSE);
+  response.set_headers(std::move(response_headers));
+  request_handler.OnResponseBackendComplete(&response);
+}
+
+// Writes the initial CONNECT-IP capsules (ADDRESS_ASSIGN, default-route
+// ROUTE_ADVERTISEMENT, and any configured DNS_ASSIGN or PREF64 capsules) to
+// `stream`. Must be called after the 200 response headers have been sent.
+void SendInitialConnectIpCapsules(
+    QuicSpdyStream& stream, const QuicIpAddress& client_ip,
+    const MasqueServerBackend& masque_server_backend) {
+  QUICHE_DCHECK(client_ip.IsIPv4()) << client_ip.ToString();
+  Capsule address_assign_capsule = Capsule::AddressAssign();
+  PrefixWithId assigned_address;
+  assigned_address.ip_prefix = quiche::QuicheIpPrefix(client_ip, 32);
+  assigned_address.request_id = 0;
+  address_assign_capsule.address_assign_capsule().assigned_addresses.push_back(
+      assigned_address);
+  stream.WriteCapsule(address_assign_capsule);
+
+  IpAddressRange default_route;
+  default_route.start_ip_address.FromString("0.0.0.0");
+  default_route.end_ip_address.FromString("255.255.255.255");
+  default_route.ip_protocol = 0;
+  Capsule route_advertisement = Capsule::RouteAdvertisement();
+  route_advertisement.route_advertisement_capsule().ip_address_ranges.push_back(
+      default_route);
+  stream.WriteCapsule(route_advertisement);
+
+  if (masque_server_backend.dns_assign_capsule()) {
+    WriteDnsAssignCapsule(&stream, *masque_server_backend.dns_assign_capsule());
+  }
+  if (masque_server_backend.pref64_capsule()) {
+    WritePref64Capsule(&stream, *masque_server_backend.pref64_capsule());
+  }
 }
 
 }  // namespace
@@ -206,34 +247,36 @@ void MasqueServerSession::OnStreamClosed(QuicStreamId stream_id) {
   QuicSimpleServerSession::OnStreamClosed(stream_id);
 }
 
-std::unique_ptr<QuicBackendResponse>
-MasqueServerSession::MaybeCheckConcealedAuth(
+bool MasqueServerSession::MaybeCheckConcealedAuthOrSendError(
     const quiche::HttpHeaderBlock& request_headers, absl::string_view authority,
     absl::string_view scheme,
-    QuicSimpleServerBackend::RequestHandler* request_handler) {
+    QuicSimpleServerBackend::RequestHandler& request_handler) {
   // TODO(dschinazi) Add command-line flag that makes this implementation
   // probe-resistant by returning the usual failure instead of 401.
   constexpr absl::string_view kConcealedAuthStatus = "401";
   if (!masque_server_backend_->IsConcealedAuthEnabled()) {
-    return nullptr;
+    return true;
   }
+  auto send_error = [&request_handler](absl::string_view status,
+                                       absl::string_view error_details) {
+    SendBackendErrorResponse(request_handler, status, error_details);
+    return false;
+  };
   auto authorization_pair = request_headers.find("authorization");
   if (authorization_pair == request_headers.end()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing authorization header");
+    return send_error(kConcealedAuthStatus, "Missing authorization header");
   }
   absl::string_view credentials = authorization_pair->second;
   quiche::QuicheTextUtils::RemoveLeadingAndTrailingWhitespace(&credentials);
   std::vector<absl::string_view> v =
       absl::StrSplit(credentials, absl::MaxSplits(' ', 1));
   if (v.size() != 2) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Authorization header missing space");
+    return send_error(kConcealedAuthStatus,
+                      "Authorization header missing space");
   }
   absl::string_view auth_scheme = v[0];
   if (auth_scheme != "Concealed") {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Unexpected auth scheme");
+    return send_error(kConcealedAuthStatus, "Unexpected auth scheme");
   }
   absl::string_view auth_parameters = v[1];
   std::vector<absl::string_view> auth_parameters_split =
@@ -261,95 +304,78 @@ MasqueServerSession::MaybeCheckConcealedAuth(
     switch (param_name[0]) {
       case 'k': {
         if (key_id.has_value()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Duplicate k");
+          return send_error(kConcealedAuthStatus, "Duplicate k");
         }
         if (!absl::WebSafeBase64Unescape(param_value, &decoded_param)) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Failed to base64 decode k");
+          return send_error(kConcealedAuthStatus, "Failed to base64 decode k");
         }
         key_id = decoded_param;
       } break;
       case 'a': {
         if (header_public_key.has_value()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Duplicate a");
+          return send_error(kConcealedAuthStatus, "Duplicate a");
         }
         if (!absl::WebSafeBase64Unescape(param_value, &decoded_param)) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Failed to base64 decode a");
+          return send_error(kConcealedAuthStatus, "Failed to base64 decode a");
         }
         header_public_key = decoded_param;
       } break;
       case 'p': {
         if (proof.has_value()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Duplicate p");
+          return send_error(kConcealedAuthStatus, "Duplicate p");
         }
         if (!absl::WebSafeBase64Unescape(param_value, &decoded_param)) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Failed to base64 decode p");
+          return send_error(kConcealedAuthStatus, "Failed to base64 decode p");
         }
         proof = decoded_param;
       } break;
       case 's': {
         if (signature_scheme.has_value()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Duplicate s");
+          return send_error(kConcealedAuthStatus, "Duplicate s");
         }
         int signature_scheme_int = 0;
         if (!absl::SimpleAtoi(param_value, &signature_scheme_int) ||
             signature_scheme_int < 0 ||
             signature_scheme_int > std::numeric_limits<uint16_t>::max()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Failed to parse s");
+          return send_error(kConcealedAuthStatus, "Failed to parse s");
         }
         signature_scheme = static_cast<uint16_t>(signature_scheme_int);
       } break;
       case 'v': {
         if (verification.has_value()) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Duplicate v");
+          return send_error(kConcealedAuthStatus, "Duplicate v");
         }
         if (!absl::WebSafeBase64Unescape(param_value, &decoded_param)) {
-          return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                            "Failed to base64 decode v");
+          return send_error(kConcealedAuthStatus, "Failed to base64 decode v");
         }
         verification = decoded_param;
       } break;
     }
   }
   if (!key_id.has_value()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing k auth parameter");
+    return send_error(kConcealedAuthStatus, "Missing k auth parameter");
   }
   if (!header_public_key.has_value()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing a auth parameter");
+    return send_error(kConcealedAuthStatus, "Missing a auth parameter");
   }
   if (!proof.has_value()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing p auth parameter");
+    return send_error(kConcealedAuthStatus, "Missing p auth parameter");
   }
   if (!signature_scheme.has_value()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing s auth parameter");
+    return send_error(kConcealedAuthStatus, "Missing s auth parameter");
   }
   if (!verification.has_value()) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Missing v auth parameter");
+    return send_error(kConcealedAuthStatus, "Missing v auth parameter");
   }
   uint8_t config_public_key[ED25519_PUBLIC_KEY_LEN];
   if (!masque_server_backend_->GetConcealedAuthKeyForId(*key_id,
                                                         config_public_key)) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Unexpected key id");
+    return send_error(kConcealedAuthStatus, "Unexpected key id");
   }
   if (*header_public_key !=
       std::string(reinterpret_cast<const char*>(config_public_key),
                   sizeof(config_public_key))) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Unexpected public key in header");
+    return send_error(kConcealedAuthStatus, "Unexpected public key in header");
   }
   std::string realm = "";
   QuicUrl url(absl::StrCat(scheme, "://", authority, "/"));
@@ -357,8 +383,7 @@ MasqueServerSession::MaybeCheckConcealedAuth(
       kEd25519SignatureScheme, *key_id, *header_public_key, scheme, url.host(),
       url.port(), realm);
   if (!key_exporter_context.has_value()) {
-    return CreateBackendErrorResponse(
-        "500", "Failed to generate key exporter context");
+    return send_error("500", "Failed to generate key exporter context");
   }
   QUIC_DVLOG(1) << "key_exporter_context: "
                 << absl::WebSafeBase64Escape(*key_exporter_context);
@@ -367,7 +392,7 @@ MasqueServerSession::MaybeCheckConcealedAuth(
   if (!GetMutableCryptoStream()->ExportKeyingMaterial(
           kConcealedAuthLabel, *key_exporter_context,
           kConcealedAuthExporterSize, &key_exporter_output)) {
-    return CreateBackendErrorResponse("500", "Key exporter failed");
+    return send_error("500", "Key exporter failed");
   }
   QUICHE_CHECK_EQ(key_exporter_output.size(), kConcealedAuthExporterSize);
   std::string signature_input =
@@ -377,7 +402,7 @@ MasqueServerSession::MaybeCheckConcealedAuth(
   std::string expected_verification = key_exporter_output.substr(
       kConcealedAuthSignatureInputSize, kConcealedAuthVerificationSize);
   if (verification != expected_verification) {
-    return CreateBackendErrorResponse(
+    return send_error(
         kConcealedAuthStatus,
         absl::StrCat("Unexpected verification, expected ",
                      absl::WebSafeBase64Escape(expected_verification),
@@ -390,29 +415,26 @@ MasqueServerSession::MaybeCheckConcealedAuth(
   QUIC_DVLOG(1) << "data_covered_by_signature: "
                 << absl::WebSafeBase64Escape(data_covered_by_signature);
   if (*signature_scheme != kEd25519SignatureScheme) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Unexpected signature scheme");
+    return send_error(kConcealedAuthStatus, "Unexpected signature scheme");
   }
   if (proof->size() != ED25519_SIGNATURE_LEN) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Unexpected proof length");
+    return send_error(kConcealedAuthStatus, "Unexpected proof length");
   }
   if (ED25519_verify(
           reinterpret_cast<const uint8_t*>(data_covered_by_signature.data()),
           data_covered_by_signature.size(),
           reinterpret_cast<const uint8_t*>(proof->data()),
           config_public_key) != 1) {
-    return CreateBackendErrorResponse(kConcealedAuthStatus,
-                                      "Signature failed to validate");
+    return send_error(kConcealedAuthStatus, "Signature failed to validate");
   }
   QUIC_LOG(INFO) << "Successfully validated signature auth for stream ID "
-                 << request_handler->stream_id();
-  return nullptr;
+                 << request_handler.stream_id();
+  return true;
 }
 
-std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
+bool MasqueServerSession::HandleMasqueRequest(
     const quiche::HttpHeaderBlock& request_headers,
-    QuicSimpleServerBackend::RequestHandler* request_handler) {
+    QuicSimpleServerBackend::RequestHandler& request_handler) {
   auto connect_udp_bind_pair = request_headers.find("connect-udp-bind");
   bool has_bind_header = false;
   if (connect_udp_bind_pair != request_headers.end()) {
@@ -429,9 +451,11 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
       // Bind doesn't have a true or false value.
       QUIC_DLOG(ERROR) << "Bad value for connect-udp-bind header: "
                        << connect_udp_bind_value;
-      return CreateBackendErrorResponse(
-          "400", absl::StrCat("Bad value for connect-udp-bind header:",
-                              connect_udp_bind_value));
+      SendBackendErrorResponse(
+          request_handler, "400",
+          absl::StrCat("Bad value for connect-udp-bind header:",
+                       connect_udp_bind_value));
+      return true;
     }
   }
 
@@ -439,60 +463,65 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
   auto authority_pair = request_headers.find(":authority");
   if (authority_pair == request_headers.end()) {
     QUIC_DLOG(ERROR) << "MASQUE request is missing :authority";
-    return CreateBackendErrorResponse("400", "Missing :authority");
+    SendBackendErrorResponse(request_handler, "400", "Missing :authority");
+    return true;
   }
   absl::string_view authority = authority_pair->second;
   // Scheme.
   auto scheme_pair = request_headers.find(":scheme");
   if (scheme_pair == request_headers.end()) {
     QUIC_DLOG(ERROR) << "MASQUE request is missing :scheme";
-    return CreateBackendErrorResponse("400", "Missing :scheme");
+    SendBackendErrorResponse(request_handler, "400", "Missing :scheme");
+    return true;
   }
   absl::string_view scheme = scheme_pair->second;
   if (scheme.empty()) {
-    return CreateBackendErrorResponse("400", "Empty scheme");
+    SendBackendErrorResponse(request_handler, "400", "Empty scheme");
+    return true;
   }
   // Concealed authentication.
-  auto concealed_auth_reply = MaybeCheckConcealedAuth(
-      request_headers, authority, scheme, request_handler);
-  if (concealed_auth_reply) {
-    return concealed_auth_reply;
+  if (!MaybeCheckConcealedAuthOrSendError(request_headers, authority, scheme,
+                                          request_handler)) {
+    return true;
   }
   // Path.
   auto path_pair = request_headers.find(":path");
   if (path_pair == request_headers.end()) {
     QUIC_DLOG(ERROR) << "MASQUE request is missing :path";
-    return CreateBackendErrorResponse("400", "Missing :path");
+    SendBackendErrorResponse(request_handler, "400", "Missing :path");
+    return true;
   }
   absl::string_view path = path_pair->second;
   if (path.empty()) {
     QUIC_DLOG(ERROR) << "MASQUE request with empty path";
-    return CreateBackendErrorResponse("400", "Empty path");
+    SendBackendErrorResponse(request_handler, "400", "Empty path");
+    return true;
   }
   // Method.
   auto method_pair = request_headers.find(":method");
   if (method_pair == request_headers.end()) {
     QUIC_DLOG(ERROR) << "MASQUE request is missing :method";
-    return CreateBackendErrorResponse("400", "Missing :method");
+    SendBackendErrorResponse(request_handler, "400", "Missing :method");
+    return true;
   }
   absl::string_view method = method_pair->second;
   if (method != "CONNECT") {
     QUIC_DLOG(ERROR) << "MASQUE request with bad method \"" << method << "\"";
     if (masque_server_backend_->IsConcealedAuthOnAllRequests()) {
-      return nullptr;
-    } else {
-      return CreateBackendErrorResponse("400", "Bad method");
+      return false;
     }
+    SendBackendErrorResponse(request_handler, "400", "Bad method");
+    return true;
   }
   // Protocol.
   auto protocol_pair = request_headers.find(":protocol");
   if (protocol_pair == request_headers.end()) {
     QUIC_DLOG(ERROR) << "MASQUE request is missing :protocol";
     if (masque_server_backend_->IsConcealedAuthOnAllRequests()) {
-      return nullptr;
-    } else {
-      return CreateBackendErrorResponse("400", "Missing :protocol");
+      return false;
     }
+    SendBackendErrorResponse(request_handler, "400", "Missing :protocol");
+    return true;
   }
   absl::string_view protocol = protocol_pair->second;
   if (protocol != "connect-udp" && protocol != "connect-ip" &&
@@ -500,79 +529,83 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
     QUIC_DLOG(ERROR) << "MASQUE request with bad protocol \"" << protocol
                      << "\"";
     if (masque_server_backend_->IsConcealedAuthOnAllRequests()) {
-      return nullptr;
-    } else {
-      return CreateBackendErrorResponse("400", "Bad protocol");
+      return false;
     }
+    SendBackendErrorResponse(request_handler, "400", "Bad protocol");
+    return true;
   }
 
   if (protocol == "connect-ip") {
     QuicSpdyStream* stream = absl::down_cast<QuicSpdyStream*>(
-        GetActiveStream(request_handler->stream_id()));
+        GetActiveStream(request_handler.stream_id()));
     if (stream == nullptr) {
       QUIC_BUG(bad masque server stream type)
           << "Unexpected stream type for stream ID "
-          << request_handler->stream_id();
-      return CreateBackendErrorResponse("500", "Bad stream type");
+          << request_handler.stream_id();
+      SendBackendErrorResponse(request_handler, "500", "Bad stream type");
+      return true;
     }
     QuicIpAddress client_ip = masque_server_backend_->GetNextClientIpAddress();
     QUIC_DLOG(INFO) << "Using client IP " << client_ip.ToString()
                     << " for CONNECT-IP stream ID "
-                    << request_handler->stream_id();
+                    << request_handler.stream_id();
     int fd = CreateTunInterface(client_ip);
     if (fd < 0) {
       QUIC_LOG(ERROR) << "Failed to create TUN interface for stream ID "
-                      << request_handler->stream_id();
-      return CreateBackendErrorResponse("500",
-                                        "Failed to create TUN interface");
+                      << request_handler.stream_id();
+      SendBackendErrorResponse(request_handler, "500",
+                               "Failed to create TUN interface");
+      return true;
     }
     if (!event_loop_->RegisterSocket(fd, kSocketEventReadable, this)) {
       QUIC_DLOG(ERROR) << "Failed to register TUN fd with the event loop";
       close(fd);
-      return CreateBackendErrorResponse("500", "Registering TUN socket failed");
+      SendBackendErrorResponse(request_handler, "500",
+                               "Registering TUN socket failed");
+      return true;
     }
-    connect_ip_server_states_.emplace_back(client_ip, stream, fd, this);
+    connect_ip_server_states_.emplace_back(stream, fd, this);
 
     quiche::HttpHeaderBlock response_headers;
     response_headers[":status"] = "200";
-    auto response = std::make_unique<QuicBackendResponse>();
-    response->set_response_type(QuicBackendResponse::INCOMPLETE_RESPONSE);
-    response->set_headers(std::move(response_headers));
-    response->set_body("");
-
-    return response;
+    QuicConnection::ScopedPacketFlusher flusher(connection());
+    SendIncompleteBackendResponse(request_handler, std::move(response_headers));
+    if (connection()->connected() && !stream->write_side_closed()) {
+      SendInitialConnectIpCapsules(*stream, client_ip, *masque_server_backend_);
+    }
+    return true;
   }
   if (protocol == "connect-ethernet") {
     QuicSpdyStream* stream = static_cast<QuicSpdyStream*>(
-        GetActiveStream(request_handler->stream_id()));
+        GetActiveStream(request_handler.stream_id()));
     if (stream == nullptr) {
       QUIC_BUG(bad masque server stream type)
           << "Unexpected stream type for stream ID "
-          << request_handler->stream_id();
-      return CreateBackendErrorResponse("500", "Bad stream type");
+          << request_handler.stream_id();
+      SendBackendErrorResponse(request_handler, "500", "Bad stream type");
+      return true;
     }
     int fd = CreateTapInterface();
     if (fd < 0) {
       QUIC_LOG(ERROR) << "Failed to create TAP interface for stream ID "
-                      << request_handler->stream_id();
-      return CreateBackendErrorResponse("500",
-                                        "Failed to create TAP interface");
+                      << request_handler.stream_id();
+      SendBackendErrorResponse(request_handler, "500",
+                               "Failed to create TAP interface");
+      return true;
     }
     if (!event_loop_->RegisterSocket(fd, kSocketEventReadable, this)) {
       QUIC_DLOG(ERROR) << "Failed to register TAP fd with the event loop";
       close(fd);
-      return CreateBackendErrorResponse("500", "Registering TAP socket failed");
+      SendBackendErrorResponse(request_handler, "500",
+                               "Registering TAP socket failed");
+      return true;
     }
     connect_ethernet_server_states_.emplace_back(stream, fd, this);
 
     quiche::HttpHeaderBlock response_headers;
     response_headers[":status"] = "200";
-    auto response = std::make_unique<QuicBackendResponse>();
-    response->set_response_type(QuicBackendResponse::INCOMPLETE_RESPONSE);
-    response->set_headers(std::move(response_headers));
-    response->set_body("");
-
-    return response;
+    SendIncompleteBackendResponse(request_handler, std::move(response_headers));
+    return true;
   }
 
   // Extract target host and port from path using default template.
@@ -582,17 +615,20 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
       path_split[3] != "udp" || path_split[4].empty() ||
       path_split[5].empty() || !path_split[6].empty()) {
     QUIC_DLOG(ERROR) << "MASQUE request with bad path \"" << path << "\"";
-    return CreateBackendErrorResponse("400", "Bad path");
+    SendBackendErrorResponse(request_handler, "400", "Bad path");
+    return true;
   }
   std::optional<std::string> host = quiche::AsciiUrlDecode(path_split[4]);
   if (!host.has_value()) {
     QUIC_DLOG(ERROR) << "Failed to decode host \"" << path_split[4] << "\"";
-    return CreateBackendErrorResponse("500", "Failed to decode host");
+    SendBackendErrorResponse(request_handler, "500", "Failed to decode host");
+    return true;
   }
   std::optional<std::string> port = quiche::AsciiUrlDecode(path_split[5]);
   if (!port.has_value()) {
     QUIC_DLOG(ERROR) << "Failed to decode port \"" << path_split[5] << "\"";
-    return CreateBackendErrorResponse("500", "Failed to decode port");
+    SendBackendErrorResponse(request_handler, "500", "Failed to decode port");
+    return true;
   }
 
   QuicSocketAddress target_server_address;
@@ -603,22 +639,23 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
     QUIC_DLOG(ERROR)
         << "Bad value for target when connect-udp-bind is present: host:"
         << host.value() << " port: " << port.value();
-    return CreateBackendErrorResponse(
-        "400",
+    SendBackendErrorResponse(
+        request_handler, "400",
         absl::StrCat(
             "Bad value for target when connect-udp-bind is present: host:",
             host.value(), " port: ", port.value()));
+    return true;
   } else if (host == "*" || port == "*") {
     // Error.
     QUIC_DLOG(ERROR)
         << "Bad value for target when connect-udp-bind is absent: host:"
         << host.value() << " port: " << port.value();
-    return CreateBackendErrorResponse(
-        "400",
+    SendBackendErrorResponse(
+        request_handler, "400",
         absl::StrCat(
             "Bad value for target when connect-udp-bind is absent: host:",
             host.value(), " port: ", port.value()));
-
+    return true;
   } else {
     // Non-bind connect udp.
 
@@ -630,12 +667,13 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
     if (!target_server_address.IsInitialized()) {
       QUIC_DLOG(ERROR) << "Failed to resolve " << authority << ": "
                        << host.value() << ":" << port.value();
-      return CreateBackendErrorResponse("500", "DNS resolution failed");
+      SendBackendErrorResponse(request_handler, "500", "DNS resolution failed");
+      return true;
     }
   }
 
   QUIC_DLOG(INFO) << "Got CONNECT_UDP request on stream ID "
-                  << request_handler->stream_id() << " target_server_address=\""
+                  << request_handler.stream_id() << " target_server_address=\""
                   << target_server_address << "\"";
   bool use_ipv6 = false;
   if (has_bind_header) {
@@ -646,30 +684,35 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
   }
 
   QuicSpdyStream* stream = absl::down_cast<QuicSpdyStream*>(
-      GetActiveStream(request_handler->stream_id()));
+      GetActiveStream(request_handler.stream_id()));
   if (stream == nullptr) {
     QUIC_BUG(bad masque server stream type)
         << "Unexpected stream type for stream ID "
-        << request_handler->stream_id();
-    return CreateBackendErrorResponse("500", "Bad stream type");
+        << request_handler.stream_id();
+    SendBackendErrorResponse(request_handler, "500", "Bad stream type");
+    return true;
   }
 
   FdWrapper fd_wrapper(use_ipv6 ? AF_INET6 : AF_INET);
   if (fd_wrapper.fd() == kQuicInvalidSocketFd) {
     QUIC_DLOG(ERROR) << "Socket creation failed";
-    return CreateBackendErrorResponse("500", "Socket creation failed");
+    SendBackendErrorResponse(request_handler, "500", "Socket creation failed");
+    return true;
   }
   QuicSocketAddress empty_address(
       (use_ipv6 ? QuicIpAddress::Any6() : QuicIpAddress::Any4()), 0);
   QuicUdpSocketApi socket_api;
   if (!socket_api.Bind(fd_wrapper.fd(), empty_address)) {
     QUIC_DLOG(ERROR) << "Socket bind failed";
-    return CreateBackendErrorResponse("500", "Socket bind failed");
+    SendBackendErrorResponse(request_handler, "500", "Socket bind failed");
+    return true;
   }
   if (!event_loop_->RegisterSocket(fd_wrapper.fd(), kSocketEventReadable,
                                    this)) {
     QUIC_DLOG(ERROR) << "Failed to register socket with the event loop";
-    return CreateBackendErrorResponse("500", "Registering socket failed");
+    SendBackendErrorResponse(request_handler, "500",
+                             "Registering socket failed");
+    return true;
   }
   QuicSocketAddress configured_address;
   configured_address.FromSocket(fd_wrapper.fd());
@@ -689,12 +732,8 @@ std::unique_ptr<QuicBackendResponse> MasqueServerSession::HandleMasqueRequest(
     // TODO(abhisinghx) : return the actual public address.
     response_headers["proxy-public-address"] = configured_address.ToString();
   }
-  auto response = std::make_unique<QuicBackendResponse>();
-  response->set_response_type(QuicBackendResponse::INCOMPLETE_RESPONSE);
-  response->set_headers(std::move(response_headers));
-  response->set_body("");
-
-  return response;
+  SendIncompleteBackendResponse(request_handler, std::move(response_headers));
+  return true;
 }
 
 QuicSpdySession* MasqueServerSession::GetQuicSpdySession() { return this; }
@@ -1088,13 +1127,9 @@ bool MasqueServerSession::ConnectUdpServerState::OnCompressionCloseCapsule(
 }
 
 MasqueServerSession::ConnectIpServerState::ConnectIpServerState(
-    QuicIpAddress client_ip, QuicSpdyStream* stream, QuicUdpSocketFd fd,
+    QuicSpdyStream* stream, QuicUdpSocketFd fd,
     MasqueServerSession* masque_session)
-    : client_ip_(client_ip),
-      stream_(stream),
-      fd_(fd),
-      masque_session_(masque_session) {
-  QUICHE_DCHECK(client_ip_.IsIPv4());
+    : stream_(stream), fd_(fd), masque_session_(masque_session) {
   QUICHE_DCHECK_NE(stream_, nullptr);
   QUICHE_DCHECK_NE(fd_, kQuicInvalidSocketFd);
   QUICHE_DCHECK_NE(masque_session_, nullptr);
@@ -1185,35 +1220,6 @@ bool MasqueServerSession::ConnectIpServerState::OnRouteAdvertisementCapsule(
     const RouteAdvertisementCapsule& capsule) {
   QUIC_DLOG(INFO) << "Ignoring received capsule " << capsule.ToString();
   return true;
-}
-
-void MasqueServerSession::ConnectIpServerState::OnHeadersWritten() {
-  QUICHE_DCHECK(client_ip_.IsIPv4()) << client_ip_.ToString();
-  Capsule address_assign_capsule = Capsule::AddressAssign();
-  PrefixWithId assigned_address;
-  assigned_address.ip_prefix = quiche::QuicheIpPrefix(client_ip_, 32);
-  assigned_address.request_id = 0;
-  address_assign_capsule.address_assign_capsule().assigned_addresses.push_back(
-      assigned_address);
-  stream()->WriteCapsule(address_assign_capsule);
-  IpAddressRange default_route;
-  default_route.start_ip_address.FromString("0.0.0.0");
-  default_route.end_ip_address.FromString("255.255.255.255");
-  default_route.ip_protocol = 0;
-  Capsule route_advertisement = Capsule::RouteAdvertisement();
-  route_advertisement.route_advertisement_capsule().ip_address_ranges.push_back(
-      default_route);
-  stream()->WriteCapsule(route_advertisement);
-
-  if (masque_session_->masque_server_backend()->dns_assign_capsule()) {
-    WriteDnsAssignCapsule(
-        stream(),
-        *masque_session_->masque_server_backend()->dns_assign_capsule());
-  }
-  if (masque_session_->masque_server_backend()->pref64_capsule()) {
-    WritePref64Capsule(
-        stream(), *masque_session_->masque_server_backend()->pref64_capsule());
-  }
 }
 
 void MasqueServerSession::SendDnsAssignCapsule(

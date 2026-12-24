@@ -2226,7 +2226,6 @@ class SavingConnectIpVisitor : public QuicSpdyStream::ConnectIpVisitor {
   received_route_advertisement_capsules() const {
     return received_route_advertisement_capsules_;
   }
-  bool headers_written() const { return headers_written_; }
 
   // From QuicSpdyStream::ConnectIpVisitor.
   bool OnAddressAssignCapsule(
@@ -2244,14 +2243,12 @@ class SavingConnectIpVisitor : public QuicSpdyStream::ConnectIpVisitor {
     received_route_advertisement_capsules_.push_back(capsule);
     return true;
   }
-  void OnHeadersWritten() override { headers_written_ = true; }
 
  private:
   std::vector<quiche::AddressAssignCapsule> received_address_assign_capsules_;
   std::vector<quiche::AddressRequestCapsule> received_address_request_capsules_;
   std::vector<quiche::RouteAdvertisementCapsule>
       received_route_advertisement_capsules_;
-  bool headers_written_ = false;
 };
 
 class SavingConnectUdpBindVisitor

@@ -327,7 +327,6 @@ class QUIC_NO_EXPORT MasqueClientSession : public QuicSpdyClientSession,
         const quiche::AddressRequestCapsule& capsule) override;
     bool OnRouteAdvertisementCapsule(
         const quiche::RouteAdvertisementCapsule& capsule) override;
-    void OnHeadersWritten() override;
 
    private:
     QuicSpdyClientStream* stream_;                    // Unowned.

@@ -107,7 +107,6 @@ class QUICHE_EXPORT QuicSpdyStream
         const quiche::AddressRequestCapsule& capsule) = 0;
     virtual bool OnRouteAdvertisementCapsule(
         const quiche::RouteAdvertisementCapsule& capsule) = 0;
-    virtual void OnHeadersWritten() = 0;
   };
 
   class QUICHE_EXPORT ConnectUdpBindVisitor {
