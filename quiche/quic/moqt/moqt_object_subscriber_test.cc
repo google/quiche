@@ -297,7 +297,7 @@ TEST_F(UpstreamFetchTaskTest, ObjectRetrievalMultiSlice) {
       /*group_id=*/3,
       /*object_id=*/0,
       /*publisher_priority=*/128,
-      /*properties=*/ObjectProperties(),
+      /*properties=*/ObjectProperties({{0, 1ULL}}),
       /*object_status=*/MoqtObjectStatus::kNormal,
       /*subgroup_id=*/1,
       /*first_object_in_subgroup=*/true,
@@ -331,6 +331,7 @@ TEST_F(UpstreamFetchTaskTest, ObjectRetrievalMultiSlice) {
             MoqtFetchTask::GetNextObjectResult::kSuccess);
   EXPECT_EQ(output.metadata.location, Location(3, 0));
   EXPECT_EQ(output.metadata.subgroup, 1);
+  EXPECT_EQ(output.metadata.properties, new_object.properties);
   EXPECT_EQ(output.metadata.status, MoqtObjectStatus::kNormal);
   EXPECT_EQ(output.metadata.publisher_priority, 128);
   EXPECT_EQ(output.metadata.payload_length, 6);
