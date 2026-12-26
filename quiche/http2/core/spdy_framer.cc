@@ -51,6 +51,26 @@ size_t GetUncompressedSerializedLength(const quiche::HttpHeaderBlock& headers) {
   return total_length;
 }
 
+size_t GetUncompressedSerializedLength(
+    const SpdyFrameWithHeaderBlockIR& frame) {
+  if (!frame.has_header_list()) {
+    return GetUncompressedSerializedLength(frame.header_block());
+  }
+  // Same accounting as above: a field count, then a length and the bytes of
+  // each name and value.
+  return sizeof(uint32_t) + frame.HeaderFieldCount() * 2 * sizeof(uint32_t) +
+         frame.HeaderFieldBytes();
+}
+
+// HPACK-encodes the header list of `frame` if it has one, else its header
+// block.
+std::string EncodeHeaders(HpackEncoder* encoder,
+                          const SpdyFrameWithHeaderBlockIR& frame) {
+  return frame.has_header_list()
+             ? encoder->EncodeHeaderList(frame.header_list())
+             : encoder->EncodeHeaderBlock(frame.header_block());
+}
+
 // Serializes the flags octet for a given SpdyHeadersIR.
 uint8_t SerializeHeaderFrameFlags(const SpdyHeadersIR& header_ir,
                                   const bool end_headers) {
@@ -295,8 +315,7 @@ size_t SpdyFramer::SpdyFrameIterator::NextFrame(ZeroCopyOutputBuffer* output) {
   if (framer_->debug_visitor_ != nullptr) {
     const auto& frame_ref =
         static_cast<const SpdyFrameWithHeaderBlockIR&>(*frame_ir);
-    const size_t header_list_size =
-        GetUncompressedSerializedLength(frame_ref.header_block());
+    const size_t header_list_size = GetUncompressedSerializedLength(frame_ref);
     framer_->debug_visitor_->OnSendCompressedFrame(
         frame_ref.stream_id(),
         is_first_frame_ ? frame_ref.frame_type() : SpdyFrameType::CONTINUATION,
@@ -558,8 +577,7 @@ void SpdyFramer::SerializeHeadersBuilderHelper(const SpdyHeadersIR& headers,
     *size = *size + 5;
   }
 
-  *hpack_encoding =
-      GetHpackEncoder()->EncodeHeaderBlock(headers.header_block());
+  *hpack_encoding = EncodeHeaders(GetHpackEncoder(), headers);
   *size = *size + hpack_encoding->size();
   if (*size > kHttp2MaxControlFrameSendSize) {
     *size = *size + GetNumberRequiredContinuationFrames(*size) *
@@ -615,8 +633,7 @@ SpdySerializedFrame SpdyFramer::SerializeHeaders(const SpdyHeadersIR& headers) {
                                SpdyFrameType::HEADERS, padding_payload_len);
 
   if (debug_visitor_) {
-    const size_t header_list_size =
-        GetUncompressedSerializedLength(headers.header_block());
+    const size_t header_list_size = GetUncompressedSerializedLength(headers);
     debug_visitor_->OnSendCompressedFrame(headers.stream_id(),
                                           SpdyFrameType::HEADERS,
                                           header_list_size, builder.length());
@@ -650,8 +667,7 @@ void SpdyFramer::SerializePushPromiseBuilderHelper(
     *size = *size + push_promise.padding_payload_len();
   }
 
-  *hpack_encoding =
-      GetHpackEncoder()->EncodeHeaderBlock(push_promise.header_block());
+  *hpack_encoding = EncodeHeaders(GetHpackEncoder(), push_promise);
   *size = *size + hpack_encoding->size();
   if (*size > kHttp2MaxControlFrameSendSize) {
     *size = *size + GetNumberRequiredContinuationFrames(*size) *
@@ -692,7 +708,7 @@ SpdySerializedFrame SpdyFramer::SerializePushPromise(
 
   if (debug_visitor_) {
     const size_t header_list_size =
-        GetUncompressedSerializedLength(push_promise.header_block());
+        GetUncompressedSerializedLength(push_promise);
     debug_visitor_->OnSendCompressedFrame(push_promise.stream_id(),
                                           SpdyFrameType::PUSH_PROMISE,
                                           header_list_size, builder.length());
@@ -1109,8 +1125,7 @@ bool SpdyFramer::SerializeHeaders(const SpdyHeadersIR& headers,
                  SpdyFrameType::HEADERS, padding_payload_len);
 
   if (debug_visitor_) {
-    const size_t header_list_size =
-        GetUncompressedSerializedLength(headers.header_block());
+    const size_t header_list_size = GetUncompressedSerializedLength(headers);
     debug_visitor_->OnSendCompressedFrame(headers.stream_id(),
                                           SpdyFrameType::HEADERS,
                                           header_list_size, builder.length());
@@ -1163,7 +1178,7 @@ bool SpdyFramer::SerializePushPromise(const SpdyPushPromiseIR& push_promise,
 
   if (debug_visitor_) {
     const size_t header_list_size =
-        GetUncompressedSerializedLength(push_promise.header_block());
+        GetUncompressedSerializedLength(push_promise);
     debug_visitor_->OnSendCompressedFrame(push_promise.stream_id(),
                                           SpdyFrameType::PUSH_PROMISE,
                                           header_list_size, builder.length());
