@@ -1054,6 +1054,16 @@ const ParameterizedMember& Dictionary::at(absl::string_view key) const {
   QUICHE_CHECK(it != end()) << "Provided key not found in dictionary";
   return it->second;
 }
+std::pair<Dictionary::iterator, bool> Dictionary::insert_or_assign(
+    absl::string_view key, ParameterizedMember value) {
+  auto it = find(key);
+  if (it != end()) {
+    it->second = std::move(value);
+    return {it, false};
+  }
+  members_.emplace_back(key, std::move(value));
+  return {members_.end() - 1, true};
+}
 Dictionary::const_iterator Dictionary::find(absl::string_view key) const {
   return absl::c_find_if(
       members_, [key](const auto& member) { return member.first == key; });

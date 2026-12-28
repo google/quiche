@@ -731,7 +731,7 @@ TEST(StructuredHeaderTest, DictionaryConstructors) {
   Dictionary dict;
   EXPECT_TRUE(dict.empty());
   EXPECT_EQ(0U, dict.size());
-  dict[key0] = member0;
+  dict.insert_or_assign(key0, member0);
   EXPECT_FALSE(dict.empty());
   EXPECT_EQ(1U, dict.size());
 
@@ -819,6 +819,72 @@ TEST(StructuredHeaderTest, DictionaryAccessors) {
   EXPECT_EQ(&member1, &dict_ref.at(key1));
   EXPECT_EQ(&member1, &dict_ref[1]);
   EXPECT_EQ(&member1, &dict_ref.at(1));
+}
+
+TEST(StructuredHeaderTest, DictionaryInsertOrAssign) {
+  using ::testing::ElementsAre;
+  using ::testing::Pair;
+
+  const ParameterizedMember member0(Item(Item::string, "Applepie"));
+  const ParameterizedMember member1(
+      std::vector<ParameterizedItem>{
+          ParameterizedItem(Item(Item::token, "foo")),
+          ParameterizedItem(Item(int64_t{42})),
+      },
+      {BooleanParam("p", true)});
+  const ParameterizedMember member2(Item(Item::byte_sequence, "hello"));
+
+  Dictionary dict;
+
+  // Insert first entry.
+  auto [it0, inserted0] = dict.insert_or_assign("key0", member0);
+  EXPECT_TRUE(inserted0);
+  ASSERT_NE(it0, dict.end());
+  EXPECT_EQ(it0, dict.find("key0"));
+  EXPECT_EQ(it0->first, "key0");
+  EXPECT_EQ(it0->second, member0);
+  EXPECT_EQ(dict.size(), 1U);
+  EXPECT_FALSE(dict.empty());
+  EXPECT_TRUE(dict.contains("key0"));
+  EXPECT_EQ(dict.at("key0"), member0);
+
+  // Insert second distinct entry (an InnerList).
+  auto [it1, inserted1] = dict.insert_or_assign("key1", member1);
+  EXPECT_TRUE(inserted1);
+  ASSERT_NE(it1, dict.end());
+  EXPECT_EQ(it1, dict.find("key1"));
+  EXPECT_EQ(it1->first, "key1");
+  EXPECT_EQ(it1->second, member1);
+  EXPECT_THAT(dict, ElementsAre(Pair("key0", member0), Pair("key1", member1)));
+
+  // Overwriting an existing key updates its value in place without changing
+  // insertion order.
+  auto [it2, inserted2] = dict.insert_or_assign("key0", member2);
+  EXPECT_FALSE(inserted2);
+  ASSERT_NE(it2, dict.end());
+  EXPECT_EQ(it2, dict.find("key0"));
+  EXPECT_EQ(it2->first, "key0");
+  EXPECT_EQ(it2->second, member2);
+  EXPECT_THAT(dict, ElementsAre(Pair("key0", member2), Pair("key1", member1)));
+
+  // Brace-initialization of ParameterizedMember works directly.
+  auto [it3, inserted3] =
+      dict.insert_or_assign("key2", {Item(true), {Param("a", 1)}});
+  EXPECT_TRUE(inserted3);
+  ASSERT_NE(it3, dict.end());
+  EXPECT_EQ(it3, dict.find("key2"));
+  EXPECT_EQ(it3->second, ParameterizedMember(Item(true), {Param("a", 1)}));
+
+  // Updating with a key view aliasing an existing key in the dictionary.
+  auto [it4, inserted4] = dict.insert_or_assign(dict.begin()->first, member0);
+  EXPECT_FALSE(inserted4);
+  ASSERT_NE(it4, dict.end());
+  EXPECT_EQ(it4, dict.begin());
+  EXPECT_EQ(it4->second, member0);
+  EXPECT_THAT(dict,
+              ElementsAre(Pair("key0", member0), Pair("key1", member1),
+                          Pair("key2", ParameterizedMember(Item(true),
+                                                           {Param("a", 1)}))));
 }
 
 TEST(StructuredHeaderTest, UnserializableDictionary) {

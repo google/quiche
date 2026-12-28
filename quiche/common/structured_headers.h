@@ -367,8 +367,8 @@ using DictionaryMember = std::pair<std::string, ParameterizedMember>;
 // Structured Headers RFC8941 Dictionary.
 //
 // Members are stored in insertion order in an underlying vector, so key-based
-// lookups (`operator[](absl::string_view)`, `at(absl::string_view)`, `find()`,
-// and `contains()`) take O(N) time.
+// operations (`insert_or_assign()`, `at(absl::string_view)`, `find()`, and
+// `contains()`) take O(N) time.
 class QUICHE_EXPORT Dictionary {
  public:
   using iterator = std::vector<DictionaryMember>::iterator;
@@ -392,11 +392,11 @@ class QUICHE_EXPORT Dictionary {
   // not contain duplicate keys (enforced via `QUICHE_DCHECK`).
   //
   // Prefer this constructor over populating a Dictionary via
-  // `operator[](absl::string_view)` whenever keys are known to be unique (or
-  // can be deduplicated up front, e.g. with a hash map): it takes ownership of
+  // `insert_or_assign()` whenever keys are known to be unique (or can be
+  // deduplicated up front, e.g. with a hash map): it takes ownership of
   // `members` in O(1) time (in non-debug builds), allows reserving capacity and
-  // moving keys directly, and avoids the O(N^2) linear lookups and intermediate
-  // default-construction of `ParameterizedMember` incurred by `operator[]`.
+  // moving keys directly, and avoids the O(N^2) linear lookups incurred by
+  // repeated `insert_or_assign()` calls.
   Dictionary(unique_keys_t, std::vector<DictionaryMember> members) noexcept;
   ~Dictionary();
   Dictionary& operator=(const Dictionary&);
@@ -417,19 +417,22 @@ class QUICHE_EXPORT Dictionary {
   const ParameterizedMember& at(std::size_t idx) const
       ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
-  // Consistent with `std::map`, if `key` does not exist in the Dictionary, then
-  // `operator[](absl::string_view)` creates an entry for it (by
-  // default-constructing an invalid `ParameterizedMember`), while `at()` aborts
-  // the program.
-  //
-  // Each call performs an O(N) linear scan, so populating N entries via
-  // `operator[]` takes O(N^2) time, copies each new key, and may repeatedly
-  // reallocate; prefer `Dictionary(Dictionary::unique_keys, ...)` when keys are
-  // unique or for large dictionaries.
-  ParameterizedMember& operator[](absl::string_view key)
-      ABSL_ATTRIBUTE_LIFETIME_BOUND;
+  // Aborts the program if `key` does not exist in the Dictionary.
   ParameterizedMember& at(absl::string_view key) ABSL_ATTRIBUTE_LIFETIME_BOUND;
   const ParameterizedMember& at(absl::string_view key) const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND;
+
+  // Inserts `(key, value)` if `key` is not present, or replaces the existing
+  // member for `key` (preserving its insertion order). Returns an iterator to
+  // the inserted or updated entry and a bool indicating whether an insertion
+  // took place (`true`) or an existing entry was updated (`false`).
+  //
+  // Each call performs an O(N) linear scan, so populating N entries via
+  // `insert_or_assign()` takes O(N^2) time, copies each new key, and may
+  // repeatedly reallocate; prefer `Dictionary(Dictionary::unique_keys, ...)`
+  // when keys are unique or for large dictionaries.
+  std::pair<iterator, bool> insert_or_assign(absl::string_view key,
+                                             ParameterizedMember value)
       ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
   const_iterator find(absl::string_view key) const
@@ -443,6 +446,17 @@ class QUICHE_EXPORT Dictionary {
   bool contains(absl::string_view key) const;
 
   friend bool operator==(const Dictionary&, const Dictionary&) = default;
+
+  // Deprecated: Prefer `insert_or_assign()` to insert or update an entry,
+  // `at()` or `find()` to look up an existing entry, or
+  // `Dictionary(Dictionary::unique_keys, ...)` when keys are unique.
+  //
+  // Consistent with `std::map`, if `key` does not exist in the Dictionary,
+  // this creates an entry for it by default-constructing an invalid
+  // `ParameterizedMember`. It will be removed once callers migrate so that
+  // `ParameterizedMember()` can also be removed.
+  ParameterizedMember& operator[](absl::string_view key)
+      ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
  private:
   // Uses a vector to hold pairs of key and dictionary member. This makes
