@@ -33,7 +33,7 @@
 #include "quiche/quic/core/quic_versions.h"
 #include "quiche/quic/core/scone.h"
 #include "quiche/quic/platform/api/quic_bug_tracker.h"
-#include "quiche/quic/platform/api/quic_exported_stats.h"
+#include "quiche/quic/platform/api/quic_client_stats.h"
 #include "quiche/quic/platform/api/quic_flag_utils.h"
 #include "quiche/quic/platform/api/quic_flags.h"
 #include "quiche/quic/platform/api/quic_logging.h"
@@ -63,8 +63,9 @@ QuicLongHeaderType EncryptionlevelToLongHeaderType(EncryptionLevel level) {
 }
 
 void LogCoalesceStreamFrameStatus(bool success) {
-  QUIC_HISTOGRAM_BOOL("QuicSession.CoalesceStreamFrameStatus", success,
-                      "Success rate of coalesing stream frames attempt.");
+  QUIC_CLIENT_HISTOGRAM_BOOL(
+      "QuicSession.CoalesceStreamFrameStatus", success,
+      "Success rate of coalesing stream frames attempt.");
 }
 
 // ScopedPacketContextSwitcher saves |packet|'s states and change states
