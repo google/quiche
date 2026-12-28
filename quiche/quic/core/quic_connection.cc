@@ -1703,7 +1703,7 @@ bool QuicConnection::OnAckFrameStart(QuicPacketNumber largest_acked,
   if (GetLargestReceivedPacketWithAck().IsInitialized() &&
       last_received_packet_info_.header.packet_number <=
           GetLargestReceivedPacketWithAck()) {
-    QUIC_DLOG(INFO) << ENDPOINT << "Received an old ack frame: ignoring";
+    QUIC_DVLOG(1) << ENDPOINT << "Received an old ack frame: ignoring";
     return true;
   }
 
@@ -1740,7 +1740,7 @@ bool QuicConnection::OnAckRange(QuicPacketNumber start, QuicPacketNumber end) {
   if (GetLargestReceivedPacketWithAck().IsInitialized() &&
       last_received_packet_info_.header.packet_number <=
           GetLargestReceivedPacketWithAck()) {
-    QUIC_DLOG(INFO) << ENDPOINT << "Received an old ack frame: ignoring";
+    QUIC_DVLOG(1) << ENDPOINT << "Received an old ack frame: ignoring";
     return true;
   }
 
@@ -1760,7 +1760,7 @@ bool QuicConnection::OnAckTimestamp(QuicPacketNumber packet_number,
   if (GetLargestReceivedPacketWithAck().IsInitialized() &&
       last_received_packet_info_.header.packet_number <=
           GetLargestReceivedPacketWithAck()) {
-    QUIC_DLOG(INFO) << ENDPOINT << "Received an old ack frame: ignoring";
+    QUIC_DVLOG(1) << ENDPOINT << "Received an old ack frame: ignoring";
     return true;
   }
 
@@ -1779,7 +1779,7 @@ bool QuicConnection::OnAckFrameEnd(
   if (GetLargestReceivedPacketWithAck().IsInitialized() &&
       last_received_packet_info_.header.packet_number <=
           GetLargestReceivedPacketWithAck()) {
-    QUIC_DLOG(INFO) << ENDPOINT << "Received an old ack frame: ignoring";
+    QUIC_DVLOG(1) << ENDPOINT << "Received an old ack frame: ignoring";
     return true;
   }
   const bool one_rtt_packet_was_acked =
