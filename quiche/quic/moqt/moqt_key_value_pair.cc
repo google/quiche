@@ -21,6 +21,7 @@
 #include "quiche/quic/moqt/moqt_types.h"
 #include "quiche/common/platform/api/quiche_bug_tracker.h"
 #include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/quiche_checked_math.h"
 #include "quiche/common/wire_serialization.h"
 
 namespace moqt {
@@ -59,27 +60,39 @@ KeyValuePairList::ValueVector KeyValuePairList::Get(uint64_t key) const {
 
 void LocationFilter::ConvertRelativeToAbsolute(
     const std::optional<Location>& largest_object) {
-  switch (type_) {
-    case MoqtLocationFilterType::kRelativeStart:
-      type_ = MoqtLocationFilterType::kAbsoluteStart;
-      if (!largest_object.has_value() ||
-          largest_object->group + 1 < start_.group) {
-        start_ = Location(0, 0);
-        break;
+  if (type_ != MoqtLocationFilterType::kRelativeStart &&
+      type_ != MoqtLocationFilterType::kNextObject) {
+    return;
+  }
+  if (!largest_object.has_value()) {
+    type_ = MoqtLocationFilterType::kAbsoluteStart;
+    start_ = Location(0, 0);
+    return;
+  }
+  uint64_t group = largest_object->group;
+  uint64_t object = 0;
+  if (type_ == MoqtLocationFilterType::kRelativeStart) {
+    if (start_.group > 0) {
+      // Compute (group + 1) - start_.group clamped to 0 without overflowing
+      // group + 1.
+      uint64_t offset = start_.group - 1;
+      group = std::max(group, offset) - offset;
+    } else if (!quiche::SafeIncrementBy<uint64_t>(group, 1)) {
+      group = kMaxGroupId;
+    }
+  } else {  // MoqtLocationFilterType::kNextObject
+    object = largest_object->object;
+    if (!quiche::SafeIncrementBy<uint64_t>(object, 1)) {
+      if (quiche::SafeIncrementBy<uint64_t>(group, 1)) {
+        object = 0;
+      } else {
+        group = kMaxGroupId;
+        object = kMaxObjectId;
       }
-      start_ = Location(largest_object->group + 1 - start_.group, 0);
-      break;
-    case MoqtLocationFilterType::kNextObject:
-      type_ = MoqtLocationFilterType::kAbsoluteStart;
-      if (!largest_object.has_value()) {
-        break;
-      }
-      start_ = largest_object->Next();
-      break;
-    default:
-      return;
+    }
   }
   type_ = MoqtLocationFilterType::kAbsoluteStart;
+  start_ = Location(group, object);
 }
 
 absl::Status LocationFilter::TrimEndLocation(const Location& end_location) {

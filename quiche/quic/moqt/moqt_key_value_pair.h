@@ -220,8 +220,11 @@ class QUICHE_EXPORT LocationFilter {
     return (group >= start().group) && group <= end().group;
   }
 
-  // Update the filter when LargestObject is learned. If the type is
-  // RelativeStart or NextObject, sets start_. Only used for subscriptions.
+  // Updates the filter when `largest_object` is learned. If the type is
+  // RelativeStart or NextObject, converts to AbsoluteStart: resolves
+  // std::nullopt to (0, 0), clamps RelativeStart underflow to (0, 0) and
+  // overflow to (kMaxGroupId, 0), and clamps NextObject overflow to
+  // (kMaxGroupId, kMaxObjectId).
   void ConvertRelativeToAbsolute(const std::optional<Location>& largest_object);
   // Only used for FETCH. Sets end_. If end_ < start_, returns a status that
   // maps to kOutOfRange.

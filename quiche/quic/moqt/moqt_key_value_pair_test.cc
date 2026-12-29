@@ -211,6 +211,57 @@ TEST_F(LocationFilterTest, TrimEndLocation) {
   EXPECT_EQ(filter.end(), Location(3, 6));
 }
 
+TEST_F(LocationFilterTest, RelativeStartClamping) {
+  LocationFilter filter_no_largest = LocationFilter::RelativeStartFilter(2);
+  filter_no_largest.ConvertRelativeToAbsolute(std::nullopt);
+  EXPECT_TRUE(filter_no_largest.WindowKnown());
+  EXPECT_EQ(filter_no_largest.start(), Location(0, 0));
+
+  LocationFilter filter_underflow = LocationFilter::RelativeStartFilter(10);
+  filter_underflow.ConvertRelativeToAbsolute(Location(3, 6));
+  EXPECT_TRUE(filter_underflow.WindowKnown());
+  EXPECT_EQ(filter_underflow.start(), Location(0, 0));
+
+  LocationFilter filter_one = LocationFilter::RelativeStartFilter(1);
+  filter_one.ConvertRelativeToAbsolute(Location(kMaxGroupId, 50));
+  EXPECT_TRUE(filter_one.WindowKnown());
+  EXPECT_EQ(filter_one.start(), Location(kMaxGroupId, 0));
+  EXPECT_FALSE(filter_one.InWindow(Location(kMaxGroupId - 1, 99)));
+  EXPECT_TRUE(filter_one.InWindow(Location(kMaxGroupId, 0)));
+  EXPECT_TRUE(filter_one.InWindow(Location(kMaxGroupId, 50)));
+
+  LocationFilter filter_two = LocationFilter::RelativeStartFilter(2);
+  filter_two.ConvertRelativeToAbsolute(Location(kMaxGroupId, 50));
+  EXPECT_TRUE(filter_two.WindowKnown());
+  EXPECT_EQ(filter_two.start(), Location(kMaxGroupId - 1, 0));
+  EXPECT_FALSE(filter_two.InWindow(Location(kMaxGroupId - 2, 99)));
+  EXPECT_TRUE(filter_two.InWindow(Location(kMaxGroupId - 1, 0)));
+
+  LocationFilter filter_max = LocationFilter::RelativeStartFilter(kMaxGroupId);
+  filter_max.ConvertRelativeToAbsolute(Location(kMaxGroupId, 50));
+  EXPECT_TRUE(filter_max.WindowKnown());
+  EXPECT_EQ(filter_max.start(), Location(1, 0));
+  EXPECT_FALSE(filter_max.InWindow(Location(0, 0)));
+  EXPECT_TRUE(filter_max.InWindow(Location(1, 0)));
+
+  LocationFilter filter_zero = LocationFilter::RelativeStartFilter(0);
+  filter_zero.ConvertRelativeToAbsolute(Location(kMaxGroupId, 50));
+  EXPECT_TRUE(filter_zero.WindowKnown());
+  EXPECT_EQ(filter_zero.start(), Location(kMaxGroupId, 0));
+}
+
+TEST_F(LocationFilterTest, NextObjectClamping) {
+  LocationFilter next_obj_wrap = LocationFilter::NextObjectFilter();
+  next_obj_wrap.ConvertRelativeToAbsolute(Location(3, kMaxObjectId));
+  EXPECT_TRUE(next_obj_wrap.WindowKnown());
+  EXPECT_EQ(next_obj_wrap.start(), Location(4, 0));
+
+  LocationFilter next_obj_max = LocationFilter::NextObjectFilter();
+  next_obj_max.ConvertRelativeToAbsolute(Location(kMaxGroupId, kMaxObjectId));
+  EXPECT_TRUE(next_obj_max.WindowKnown());
+  EXPECT_EQ(next_obj_max.start(), Location(kMaxGroupId, kMaxObjectId));
+}
+
 TEST_F(LocationFilterTest, InvalidConstructors) {
   LocationFilter filter = LocationFilter::NoLocationFilter();
   EXPECT_QUICHE_BUG(
