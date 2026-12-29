@@ -7819,6 +7819,39 @@ TEST_P(EndToEndPacketReorderingTest, ReorderedPathChallenge) {
   QuicIpAddress new_host = TestLoopback(2);
   EXPECT_NE(old_addr.host(), new_host);
 
+  QuicConnection* client_connection = GetClientConnection();
+  ASSERT_TRUE(client_connection);
+
+  // Record which client packet numbers carry PATH_CHALLENGE frames processed by
+  // the server, so we verify the initial reordered PATH_CHALLENGE itself was
+  // accepted even if scheduling jitter triggers a later QuicPathValidator
+  // retry.
+  class PathChallengePacketVisitor : public QuicConnectionDebugVisitor {
+   public:
+    void OnPacketHeader(const QuicPacketHeader& header,
+                        QuicTime /*receive_time*/,
+                        EncryptionLevel /*level*/) override {
+      last_packet_number_ = header.packet_number;
+    }
+    void OnPathChallengeFrame(
+        const QuicPathChallengeFrame& /*frame*/) override {
+      path_challenge_packet_numbers_.push_back(last_packet_number_);
+    }
+    const std::vector<QuicPacketNumber>& path_challenge_packet_numbers() const {
+      return path_challenge_packet_numbers_;
+    }
+
+   private:
+    QuicPacketNumber last_packet_number_;
+    std::vector<QuicPacketNumber> path_challenge_packet_numbers_;
+  };
+  PathChallengePacketVisitor server_debug_visitor;
+  server_thread_->ScheduleAndWaitForCompletion([&]() {
+    QuicConnection* server_connection = GetServerConnection();
+    ASSERT_NE(server_connection, nullptr);
+    server_connection->set_debug_visitor(&server_debug_visitor);
+  });
+
   // Setup writer wrapper to hold the probing packet.
   auto holding_writer = new PacketHoldingWriter();
   client_->UseWriter(holding_writer);
@@ -7827,6 +7860,8 @@ TEST_P(EndToEndPacketReorderingTest, ReorderedPathChallenge) {
 
   // A packet with PATH_CHALLENGE will be held in the writer.
   client_->client()->ValidateNewNetwork(new_host);
+  const QuicPacketNumber reordered_probe_packet_number =
+      client_connection->sent_packet_manager().GetLargestSentPacket();
 
   // Send (on-hold) PATH_CHALLENGE after this request.
   client_->SendRequest("/foo");
@@ -7835,23 +7870,27 @@ TEST_P(EndToEndPacketReorderingTest, ReorderedPathChallenge) {
   client_->WaitForResponse();
 
   EXPECT_EQ(kFooResponseBody, client_->response_body());
-  // Send yet another request after the PATH_CHALLENGE, when this request
-  // returns, the probing is guaranteed to have been received by the server, and
-  // the server's response to probing is guaranteed to have been received by the
-  // client.
-  EXPECT_EQ(kBarResponseBody, client_->SendSynchronousRequest("/bar"));
 
-  // Client should have received a PATH_CHALLENGE.
-  QuicConnection* client_connection = GetClientConnection();
-  ASSERT_TRUE(client_connection);
-  EXPECT_EQ(1u,
-            client_connection->GetStats().num_connectivity_probing_received);
+  // Wait for the client to receive the server's PATH_CHALLENGE and finish path
+  // validation on the alternative socket.
+  EXPECT_TRUE(client_->WaitUntil(/*timeout_ms=*/5000, [&]() {
+    return !client_->client()->HasPendingPathValidation() &&
+           client_connection->GetStats().num_connectivity_probing_received >=
+               1u;
+  }));
+  // Use EXPECT_GE because real-time PTO or QuicPathValidator's 300ms retry
+  // timer can legitimately retransmit PATH_CHALLENGE under scheduling jitter.
+  EXPECT_GE(client_connection->GetStats().num_connectivity_probing_received,
+            1u);
 
   server_thread_->Pause();
   QuicConnection* server_connection = GetServerConnection();
   if (server_connection != nullptr) {
-    EXPECT_EQ(1u,
-              server_connection->GetStats().num_connectivity_probing_received);
+    server_connection->set_debug_visitor(nullptr);
+    EXPECT_THAT(server_debug_visitor.path_challenge_packet_numbers(),
+                testing::Contains(reordered_probe_packet_number));
+    EXPECT_GE(server_connection->GetStats().num_connectivity_probing_received,
+              1u);
   } else {
     ADD_FAILURE() << "Missing server connection";
   }
