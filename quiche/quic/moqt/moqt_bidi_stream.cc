@@ -118,6 +118,7 @@ void MoqtBidiStreamBase::OnFatalError(absl::Status status) {
   if (!error_code.has_value()) {
     switch (status.code()) {
       case absl::StatusCode::kInvalidArgument:
+      case absl::StatusCode::kOutOfRange:
         error_code = MoqtError::kProtocolViolation;
         break;
       case absl::StatusCode::kAlreadyExists:

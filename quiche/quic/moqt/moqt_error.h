@@ -59,6 +59,8 @@ inline constexpr webtransport::StreamErrorCode kResetCodeUnknownObjectStatus =
 inline constexpr webtransport::StreamErrorCode kResetCodeExpiredAuthToken =
     0x07;
 inline constexpr webtransport::StreamErrorCode kResetCodeExcessiveLoad = 0x09;
+// Stream reset code for INVALID_RANGE (added in draft-24).
+inline constexpr webtransport::StreamErrorCode kResetCodeInvalidRange = 0x11;
 inline constexpr webtransport::StreamErrorCode kResetCodeMalformedTrack = 0x12;
 
 // Used for SUBSCRIBE_ERROR, PUBLISH_NAMESPACE_ERROR, PUBLISH_NAMESPACE_CANCEL,

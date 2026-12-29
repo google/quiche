@@ -275,4 +275,18 @@ TEST_F(MoqtBidiStreamTest, IncomingUpdateQueue) {
   EXPECT_EQ(stream_->NextIncomingUpdate(), std::nullopt);
 }
 
+TEST_F(MoqtBidiStreamTest, OutOfRangeMapsToProtocolViolation) {
+  EXPECT_CALL(error_callback_,
+              Call(MoqtError::kProtocolViolation, "invalid range"));
+  EXPECT_FALSE(stream_->CheckStatus(absl::OutOfRangeError("invalid range")));
+}
+
+TEST(MoqtErrorTest, InvalidRangeStreamErrorConversion) {
+  EXPECT_EQ(StatusToMoqtStreamError(absl::OutOfRangeError("invalid range")),
+            kResetCodeInvalidRange);
+  EXPECT_THAT(
+      MoqtStreamErrorToStatus(kResetCodeInvalidRange, "invalid range"),
+      quiche::test::StatusIs(absl::StatusCode::kOutOfRange, "invalid range"));
+}
+
 }  // namespace moqt::test

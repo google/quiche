@@ -90,6 +90,8 @@ absl::Status MoqtStreamErrorToStatus(webtransport::StreamErrorCode error_code,
       return absl::FailedPreconditionError(reason_phrase);
     case kResetCodeTooFarBehind:
       return absl::DeadlineExceededError(reason_phrase);
+    case kResetCodeInvalidRange:
+      return absl::OutOfRangeError(reason_phrase);
     case kResetCodeMalformedTrack:
       return absl::InvalidArgumentError(reason_phrase);
     default:
@@ -116,7 +118,7 @@ webtransport::StreamErrorCode StatusToMoqtStreamError(absl::Status status) {
     case absl::StatusCode::kFailedPrecondition:
       return kResetCodeUnknownObjectStatus;
     case absl::StatusCode::kOutOfRange:
-      return kResetCodeTooFarBehind;
+      return kResetCodeInvalidRange;
     case absl::StatusCode::kInvalidArgument:
       return kResetCodeMalformedTrack;
     default:
