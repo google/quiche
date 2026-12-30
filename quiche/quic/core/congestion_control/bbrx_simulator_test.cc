@@ -3278,8 +3278,14 @@ TEST_P(Bbr3DefaultTopologyTest, ProbeRttB3P7Uses75PercentBdpTarget) {
   CreateNetwork(params);
 
   // Transfer continuously for 25s to traverse multiple 10s PROBE_RTT windows.
-  sender_endpoint_.AddBytesToTransfer(12 * 1024 * 1024);
+  sender_endpoint_.AddBytesToTransfer(16 * 1024 * 1024);
   simulator_.RunFor(QuicTime::Delta::FromSeconds(25));
+  // If the fixed 25s window ended during a periodic PROBE_RTT drain (after
+  // MaybeExpireMinRtt overwrote min_rtt with a queued sample), wait for
+  // PROBE_RTT to finish draining back to PROBE_BW before checking min_rtt.
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2)));
 
   EXPECT_APPROX_EQ(params.BottleneckBandwidth(),
                    sender_debug_state().bandwidth_hi, 0.05f);
@@ -3365,6 +3371,11 @@ TEST_P(Bbr3DefaultTopologyTest, EarlyMinRttIncreaseB3RICombinedWithB3P7) {
   simulator_.RunFor(QuicTime::Delta::FromSeconds(3));
   TestLink()->set_propagation_delay(QuicTime::Delta::FromMilliseconds(39));
   simulator_.RunFor(QuicTime::Delta::FromSeconds(25));
+  // Wait for any in-progress periodic PROBE_RTT to finish draining so min_rtt
+  // reflects the post-drain RTT rather than the pre-drain expiration sample.
+  ASSERT_TRUE(simulator_.RunUntilOrTimeout(
+      [this]() { return sender_debug_state().mode == Bbr2Mode::PROBE_BW; },
+      QuicTime::Delta::FromSeconds(2)));
 
   EXPECT_GE(bbr3_sender()->early_min_rtt_increases(), 1u);
   EXPECT_GE(sender_debug_state().min_rtt,
