@@ -2150,6 +2150,57 @@ TEST(ResponseIndeterminateLengthEncoder, MustNotEncodeTrailersTwice) {
   EXPECT_THAT(status_or_encoded_data, test::StatusIs(kInvalidArgument));
 }
 
+TEST(ResponseIndeterminateLengthEncoder,
+     OutOfOrderErrorsReportPreviousSection) {
+  {
+    BinaryHttpResponse::IndeterminateLengthEncoder encoder;
+    EXPECT_THAT(
+        encoder.EncodeBodyChunks({}, true),
+        test::StatusIs(kInvalidArgument,
+                       HasSubstr("EncodeBodyChunks called in incorrect "
+                                 "section: FramingIndicator")));
+  }
+  {
+    BinaryHttpResponse::IndeterminateLengthEncoder encoder;
+    EXPECT_THAT(
+        encoder.EncodeTrailers({}),
+        test::StatusIs(kInvalidArgument,
+                       HasSubstr("EncodeTrailers called in incorrect section: "
+                                 "FramingIndicator")));
+  }
+  {
+    BinaryHttpResponse::IndeterminateLengthEncoder encoder;
+    QUICHE_EXPECT_OK(encoder.EncodeHeaders(200, {}));
+    EXPECT_THAT(
+        encoder.EncodeInformationalResponse(102, {}),
+        test::StatusIs(
+            kInvalidArgument,
+            HasSubstr(
+                "EncodeInformationalResponse called in incorrect section: "
+                "Body")));
+  }
+  {
+    BinaryHttpResponse::IndeterminateLengthEncoder encoder;
+    QUICHE_EXPECT_OK(encoder.EncodeHeaders(200, {}));
+    EXPECT_THAT(
+        encoder.EncodeHeaders(200, {}),
+        test::StatusIs(
+            kInvalidArgument,
+            HasSubstr("EncodeHeaders called in incorrect section: Body")));
+  }
+  {
+    BinaryHttpResponse::IndeterminateLengthEncoder encoder;
+    QUICHE_EXPECT_OK(encoder.EncodeHeaders(200, {}));
+    QUICHE_EXPECT_OK(encoder.EncodeBodyChunks({}, true));
+    EXPECT_THAT(
+        encoder.EncodeBodyChunks({}, true),
+        test::StatusIs(
+            kInvalidArgument,
+            HasSubstr("EncodeBodyChunks called in incorrect section: "
+                      "Trailer")));
+  }
+}
+
 TEST(IndeterminateLengthDecoder, TruncatedTrailers) {
   RequestMessageSectionTestHandler handler;
   BinaryHttpRequest::IndeterminateLengthDecoder decoder(&handler);
@@ -2374,6 +2425,30 @@ TEST(BinaryHttpResponse, DecodeBody) {
       response.DebugString(),
       StrEq("BinaryHttpResponse(200){BinaryHttpMessage{Headers{Field{server="
             "Apache}}Body{Hello, world!\r\n}}}"));
+}
+
+TEST(BinaryHttpResponse, DecodeInvalidStatusCode) {
+  struct TestCase {
+    absl::string_view encoded_status_code;
+    absl::string_view expected_status_code;
+  };
+  constexpr TestCase kTestCases[] = {
+      {"00", "0"},
+      {"4063", "99"},
+      {"4258", "600"},
+      {"800100C8", "65736"},
+  };
+  for (const TestCase& test_case : kTestCases) {
+    std::string data;
+    ASSERT_TRUE(absl::HexStringToBytes(
+        absl::StrCat("01", test_case.encoded_status_code, "0000"), &data));
+    EXPECT_THAT(
+        BinaryHttpResponse::Create(data),
+        test::StatusIs(kInvalidArgument,
+                       HasSubstr(absl::StrCat("Invalid response status code: ",
+                                              test_case.expected_status_code))))
+        << "encoded_status_code=" << test_case.encoded_status_code;
+  }
 }
 
 TEST(BHttpResponse, AddBadInformationalResponseCode) {
