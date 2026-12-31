@@ -12,6 +12,7 @@
 #include "quiche/http2/adapter/header_validator_base.h"
 #include "quiche/http2/core/http2_constants.h"
 #include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/quiche_text_utils.h"
 
 namespace http2 {
 namespace adapter {
@@ -297,6 +298,11 @@ HeaderValidator::ContentLengthStatus HeaderValidator::HandleContentLength(
     return CONTENT_LENGTH_ERROR;
   }
 
+  // Content-Length is 1*DIGIT (RFC 9110 Section 8.6), but absl::SimpleAtoi()
+  // also accepts a leading sign and surrounding whitespace.
+  if (!quiche::QuicheTextUtils::IsAllDigits(value)) {
+    return CONTENT_LENGTH_ERROR;
+  }
   size_t content_length = 0;
   const bool valid = absl::SimpleAtoi(value, &content_length);
   if (!valid) {
