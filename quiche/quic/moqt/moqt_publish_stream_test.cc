@@ -163,6 +163,7 @@ TEST_F(MoqtPublishRequestStreamTest, ReceiveRequestError) {
   MoqtRequestError request_error(RequestErrorCode::kUnauthorized,
                                  quic::QuicTimeDelta::FromSeconds(5),
                                  "Unauthorized");
+  ExpectFin(mock_stream_);
   QUICHE_EXPECT_OK(stream_->OnControlMessage(request_error));
 
   // Verify response callback was called with error.

@@ -2705,6 +2705,50 @@ TEST_F(MoqtSessionTest, PublishSuccess) {
             quic::QuicTimeDelta::FromSeconds(2));
 }
 
+TEST_F(MoqtSessionTest, RepublishAfterRequestError) {
+  CreateTrackPublisher();
+  auto publisher = publisher_.GetTrack(kDefaultTrackName());
+  webtransport::test::InMemoryStreamWithWriteBuffer rejected(4);
+  webtransport::test::InMemoryStreamWithWriteBuffer retry(8);
+  EXPECT_CALL(mock_session_, CanOpenNextOutgoingBidirectionalStream())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(mock_session_, OpenOutgoingBidirectionalStream())
+      .WillOnce(Return(&rejected))
+      .WillOnce(Return(&retry));
+
+  MoqtRequestError denied{RequestErrorCode::kUnauthorized,
+                          quic::QuicTimeDelta::Zero(), "denied"};
+  int errors = 0;
+  MessageParameters first;
+  first.authorization_tokens.emplace_back(AuthTokenType::kOutOfBand, "old");
+  ASSERT_TRUE(
+      session_.Publish(publisher, first, kNoProperties, [&](auto reply) {
+        ++errors;
+        ASSERT_TRUE(std::holds_alternative<MoqtRequestErrorInfo>(reply));
+        EXPECT_EQ(std::get<MoqtRequestErrorInfo>(reply), denied);
+      }));
+  ASSERT_TRUE(MoqtSessionPeer::RequestIdIsLivePublisher(&session_, 0));
+  EXPECT_FALSE(rejected.write_buffer().empty());
+  rejected.Receive(SerializeGenericMessage(denied), /*fin=*/true);
+  EXPECT_EQ(errors, 1);
+  EXPECT_TRUE(rejected.fin_sent());
+  EXPECT_FALSE(MoqtSessionPeer::RequestIdIsLivePublisher(&session_, 0));
+
+  // The old stream still exists. A fresh PUBLISH must work on this session.
+  MessageParameters second;
+  second.authorization_tokens.emplace_back(AuthTokenType::kOutOfBand, "new");
+  bool accepted = false;
+  ASSERT_TRUE(
+      session_.Publish(publisher, second, kNoProperties, [&](auto reply) {
+        accepted = std::holds_alternative<MessageParameters>(reply);
+      }));
+  EXPECT_FALSE(retry.write_buffer().empty());
+  retry.Receive(SerializeGenericMessage(MoqtRequestOk()), /*fin=*/false);
+  EXPECT_TRUE(accepted);
+  EXPECT_FALSE(retry.fin_sent());
+  EXPECT_EQ(errors, 1);
+}
+
 TEST_F(MoqtSessionTest, PublishCannotOpenStream) {
   CreateTrackPublisher();
   std::shared_ptr<MoqtTrackPublisher> track_publisher =

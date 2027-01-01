@@ -115,6 +115,7 @@ absl::Status MoqtPublishRequestStream::OnControlMessage(
           "REQUEST_ERROR contains invalid redirect for PUBLISH");
     }
     std::move(response_callback_)(message);
+    Fin();
     return absl::OkStatus();
   }
   if (!RedirectAllowedByRequestError(message.redirect,
