@@ -9317,6 +9317,62 @@ TEST(OgHttp2AdapterTest, SetCookieRoundtrip) {
             client_adapter->ProcessBytes(server_visitor.data()));
 }
 
+// Repeated header names are sent as separate fields in the order submitted.
+TEST(OgHttp2AdapterTest, ClientSendsRepeatedHeaderNamesInOrder) {
+  TestVisitor client_visitor;
+  OgHttp2Adapter::Options client_options;
+  client_options.perspective = Perspective::kClient;
+  auto client_adapter = OgHttp2Adapter::Create(client_visitor, client_options);
+
+  TestVisitor server_visitor;
+  OgHttp2Adapter::Options server_options;
+  server_options.perspective = Perspective::kServer;
+  auto server_adapter = OgHttp2Adapter::Create(server_visitor, server_options);
+
+  const int32_t stream_id =
+      client_adapter->SubmitRequest(ToHeaders({{":method", "GET"},
+                                               {":scheme", "https"},
+                                               {":authority", "example.com"},
+                                               {":path", "/"},
+                                               {"x-a", "1"},
+                                               {"x-b", "2"},
+                                               {"x-a", "3"}}),
+                                    /*end_stream=*/true, nullptr);
+  ASSERT_EQ(1, stream_id);
+
+  testing::InSequence s;
+
+  EXPECT_CALL(client_visitor, OnBeforeFrameSent(SETTINGS, 0, _, 0x0));
+  EXPECT_CALL(client_visitor, OnFrameSent(SETTINGS, 0, _, 0x0, 0));
+  EXPECT_CALL(client_visitor,
+              OnBeforeFrameSent(HEADERS, stream_id, _,
+                                END_STREAM_FLAG | END_HEADERS_FLAG));
+  EXPECT_CALL(client_visitor,
+              OnFrameSent(HEADERS, stream_id, _,
+                          END_STREAM_FLAG | END_HEADERS_FLAG, 0));
+  EXPECT_EQ(0, client_adapter->Send());
+
+  EXPECT_CALL(server_visitor, OnFrameHeader(0, _, SETTINGS, 0));
+  EXPECT_CALL(server_visitor, OnSettingsStart());
+  EXPECT_CALL(server_visitor, OnSetting(_)).Times(testing::AnyNumber());
+  EXPECT_CALL(server_visitor, OnSettingsEnd());
+  EXPECT_CALL(server_visitor, OnFrameHeader(1, _, HEADERS, 5));
+  EXPECT_CALL(server_visitor, OnBeginHeadersForStream(1));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, ":method", "GET"));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, ":scheme", "https"));
+  EXPECT_CALL(server_visitor,
+              OnHeaderForStream(1, ":authority", "example.com"));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, ":path", "/"));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, "x-a", "1"));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, "x-b", "2"));
+  EXPECT_CALL(server_visitor, OnHeaderForStream(1, "x-a", "3"));
+  EXPECT_CALL(server_visitor, OnEndHeadersForStream(1));
+  EXPECT_CALL(server_visitor, OnEndStream(1));
+
+  const int64_t result = server_adapter->ProcessBytes(client_visitor.data());
+  EXPECT_EQ(client_visitor.data().size(), static_cast<size_t>(result));
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace adapter

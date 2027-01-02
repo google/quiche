@@ -1,8 +1,11 @@
 #ifndef QUICHE_HTTP2_ADAPTER_OGHTTP2_UTIL_H_
 #define QUICHE_HTTP2_ADAPTER_OGHTTP2_UTIL_H_
 
+#include <memory>
+
 #include "absl/types/span.h"
 #include "quiche/http2/adapter/http2_protocol.h"
+#include "quiche/http2/core/spdy_protocol.h"
 #include "quiche/common/http/http_header_block.h"
 #include "quiche/common/platform/api/quiche_export.h"
 
@@ -11,6 +14,11 @@ namespace adapter {
 
 QUICHE_EXPORT quiche::HttpHeaderBlock ToHeaderBlock(
     absl::Span<const Header> headers);
+
+// Returns a HEADERS frame for `stream_id` that carries a copy of `headers` as
+// an ordered header list, without building a quiche::HttpHeaderBlock.
+QUICHE_EXPORT std::unique_ptr<spdy::SpdyHeadersIR> ToHeadersFrame(
+    Http2StreamId stream_id, absl::Span<const Header> headers);
 
 }  // namespace adapter
 }  // namespace http2

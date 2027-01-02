@@ -261,7 +261,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
           send_window(stream_send_window) {}
 
     WindowManager window_manager;
-    std::unique_ptr<quiche::HttpHeaderBlock> trailers;
+    std::unique_ptr<spdy::SpdyHeadersIR> trailers;
     void* user_data = nullptr;
     int32_t send_window;
     std::optional<HeaderType> received_header_type;
@@ -365,7 +365,7 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
   };
 
   struct QUICHE_EXPORT PendingStreamState {
-    quiche::HttpHeaderBlock headers;
+    std::unique_ptr<spdy::SpdyHeadersIR> headers;
     void* user_data = nullptr;
     bool end_stream;
   };
@@ -491,10 +491,10 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
                          std::unique_ptr<MetadataSource> source);
   void SerializeMetadata(Http2StreamId stream_id);
 
-  void SendHeaders(Http2StreamId stream_id, quiche::HttpHeaderBlock headers,
+  void SendHeaders(std::unique_ptr<spdy::SpdyHeadersIR> headers,
                    bool end_stream);
 
-  void SendTrailers(Http2StreamId stream_id, quiche::HttpHeaderBlock trailers);
+  void SendTrailers(std::unique_ptr<spdy::SpdyHeadersIR> trailers);
 
   // Encapsulates the RST_STREAM NO_ERROR behavior described in RFC 7540
   // Section 8.1.
@@ -507,9 +507,9 @@ class QUICHE_EXPORT OgHttp2Session : public Http2Session,
   // iterator pointing to it.
   StreamStateMap::iterator CreateStream(Http2StreamId stream_id);
 
-  // Creates a stream for `stream_id`, stores the `data_source` and `user_data`
-  // in the stream state, and sends the `headers`.
-  void StartRequest(Http2StreamId stream_id, quiche::HttpHeaderBlock headers,
+  // Creates a stream for the stream ID of `headers`, stores the `user_data` in
+  // the stream state, and sends the `headers`.
+  void StartRequest(std::unique_ptr<spdy::SpdyHeadersIR> headers,
                     void* user_data, bool end_stream);
 
   // Sends headers for pending streams as long as the stream limit allows.

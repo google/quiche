@@ -1,5 +1,6 @@
 #include "quiche/http2/adapter/oghttp2_util.h"
 
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -75,6 +76,27 @@ TEST(ToHeaderBlock, RepeatedResponseHeaderNames) {
   const std::vector<Header> headers = ToHeaders(pairs);
   quiche::HttpHeaderBlock block = ToHeaderBlock(headers);
   EXPECT_THAT(block, testing::ElementsAreArray(expected));
+}
+
+TEST(ToHeadersFrame, EmptySpan) {
+  std::unique_ptr<spdy::SpdyHeadersIR> frame = ToHeadersFrame(3, {});
+  EXPECT_EQ(3u, frame->stream_id());
+  EXPECT_TRUE(frame->has_header_list());
+  EXPECT_TRUE(frame->header_list().empty());
+  EXPECT_TRUE(frame->header_block().empty());
+}
+
+TEST(ToHeadersFrame, KeepsOrderAndRepeatedNames) {
+  const std::vector<HeaderPair> pairs = {{":status", "200"},
+                                         {"set-cookie", "chocolate_chip=yummy"},
+                                         {"content-length", "42"},
+                                         {"set-cookie", "macadamia_nut=okay"}};
+  const std::vector<Header> headers = ToHeaders(pairs);
+  std::unique_ptr<spdy::SpdyHeadersIR> frame = ToHeadersFrame(1, headers);
+  EXPECT_EQ(1u, frame->stream_id());
+  EXPECT_FALSE(frame->fin());
+  EXPECT_TRUE(frame->header_block().empty());
+  EXPECT_THAT(frame->header_list(), testing::ElementsAreArray(pairs));
 }
 
 }  // namespace

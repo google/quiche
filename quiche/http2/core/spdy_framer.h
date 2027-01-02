@@ -276,8 +276,10 @@ class QUICHE_EXPORT SpdyFramer {
     SpdyFramer* GetFramer() const { return framer_; }
 
     void SetEncoder(const SpdyFrameWithHeaderBlockIR* ir) {
-      encoder_ =
-          framer_->GetHpackEncoder()->EncodeHeaderSet(ir->header_block());
+      HpackEncoder* const encoder = framer_->GetHpackEncoder();
+      encoder_ = ir->has_header_list()
+                     ? encoder->EncodeHeaderListProgressively(ir->header_list())
+                     : encoder->EncodeHeaderSet(ir->header_block());
     }
 
     bool has_next_frame() const { return has_next_frame_; }
