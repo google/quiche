@@ -209,6 +209,7 @@ MoqtFetchTask::GetNextObjectResult UpstreamFetchTask::GetNextObject(
   output.metadata.location =
       Location(next_object_->group_id, next_object_->object_id);
   output.metadata.subgroup = next_object_->subgroup_id;
+  output.metadata.properties = next_object_->properties;
   output.metadata.status = next_object_->object_status;
   output.metadata.publisher_priority = next_object_->publisher_priority;
   output.metadata.payload_length = next_object_->payload_length;
